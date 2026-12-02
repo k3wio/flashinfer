@@ -18,7 +18,16 @@ META = OpMeta(
     name="hyperconnection_gate",
     group="gemm",
     api_style="planned",
-    entry_points=("Query", "Config", "plan", "run", "reference", "is_supported"),
+    entry_points=(
+        "Query",
+        "Config",
+        "plan",
+        "run",
+        "run_mxfp8",
+        "reference",
+        "reference_mxfp8",
+        "is_supported",
+    ),
     dtypes=("bf16",),
     requires=("triton",),
     provenance=Provenance(
@@ -34,6 +43,15 @@ META = OpMeta(
 )
 
 if TYPE_CHECKING:
-    from .api import Config, Query, is_supported, plan, reference, run
+    from .api import (
+        Config,
+        Query,
+        is_supported,
+        plan,
+        reference,
+        reference_mxfp8,
+        run,
+        run_mxfp8,
+    )
 
 install_lazy_api(globals(), META)

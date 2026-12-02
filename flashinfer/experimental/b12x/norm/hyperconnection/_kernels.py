@@ -137,6 +137,56 @@ def _gate_mean_kernel(
 
 
 @triton.jit
+def _gate_mean_mxfp8_kernel(
+    normalized_ptr,
+    gate_logits_ptr,
+    out_ptr,
+    a_values_ptr,
+    a_scales_ptr,
+    HIDDEN_SIZE: tl.constexpr,
+    STREAMS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    hidden_block = tl.program_id(1).to(tl.int64)
+    cols = hidden_block * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
+    mask = cols < HIDDEN_SIZE
+    token_base = token * STREAMS * HIDDEN_SIZE
+    total = tl.zeros((BLOCK_H,), tl.float32)
+    for stream in tl.static_range(0, STREAMS):
+        offsets = token_base + stream * HIDDEN_SIZE + cols
+        values = tl.load(normalized_ptr + offsets, mask=mask, other=0.0).to(tl.bfloat16)
+        logits = tl.load(gate_logits_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        gate = tl.sigmoid(logits).to(tl.bfloat16)
+        product = (gate * values).to(tl.bfloat16)
+        total += product.to(tl.float32)
+    out_offsets = token * HIDDEN_SIZE + cols
+    bf16_out = (total / STREAMS).to(tl.bfloat16)
+    tl.store(out_ptr + out_offsets, bf16_out, mask=mask)
+
+    GROUPS: tl.constexpr = BLOCK_H // 32
+    vals_f = tl.where(mask, bf16_out.to(tl.float32), 0.0).reshape((GROUPS, 32))
+    max_abs = tl.max(tl.abs(vals_f), axis=1)
+    raw_scale = max_abs * (1.0 / 448.0)
+    bits = raw_scale.to(tl.uint32, bitcast=True)
+    mant = bits & 0x007FFFFF
+    rounded_bits = tl.where(mant != 0, (bits + 0x00800000) & 0x7F800000, bits)
+    ue8m0_i32 = tl.where(max_abs == 0.0, 127, ((rounded_bits >> 23) & 0xFF).to(tl.int32))
+    ue8m0_i32 = tl.minimum(tl.maximum(ue8m0_i32, 1), 254)
+    inv_scale = tl.exp2((127 - ue8m0_i32).to(tl.float32))
+    q_vals = (
+        tl.clamp(vals_f * inv_scale[:, None], -448.0, 448.0)
+        .reshape((BLOCK_H,))
+        .to(tl.float8e4nv)
+    )
+    tl.store(a_values_ptr + out_offsets, q_vals, mask=mask)
+
+    sb = hidden_block * GROUPS + tl.arange(0, GROUPS).to(tl.int64)
+    sb_mask = sb < (HIDDEN_SIZE // 32)
+    tl.store(a_scales_ptr + token * (HIDDEN_SIZE // 32) + sb, ue8m0_i32.to(tl.uint8), mask=sb_mask)
+
+
+@triton.jit
 def _combine_kernel(
     state_ptr,
     block_output_ptr,
@@ -235,6 +285,32 @@ def _gate_mean_launch(
         HIDDEN_SIZE=hidden_size,
         STREAMS=streams,
         BLOCK_H=block_h,
+        num_warps=4,
+    )
+
+
+def _gate_mean_mxfp8_launch(
+    normalized: torch.Tensor,
+    gate_logits: torch.Tensor,
+    out: torch.Tensor,
+    a_values: torch.Tensor,
+    a_scales: torch.Tensor,
+    streams: int,
+    hidden_size: int,
+    block_h: int,
+) -> None:
+    eff_block = max(32, int(block_h))
+    _gate_mean_mxfp8_kernel[
+        (int(normalized.shape[0]), triton.cdiv(hidden_size, eff_block))
+    ](
+        normalized,
+        gate_logits,
+        out,
+        a_values,
+        a_scales,
+        HIDDEN_SIZE=hidden_size,
+        STREAMS=streams,
+        BLOCK_H=eff_block,
         num_warps=4,
     )
 
