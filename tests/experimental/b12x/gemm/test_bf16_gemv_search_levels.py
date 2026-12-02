@@ -254,3 +254,49 @@ def test_large_n_prefill_exposes_tk128_tiles_and_validates_prefill_tile():
             GemvConfig(backend="prefill", prefill_tile=_PREFILL_TK128_TILES[0]),
             gb10,
         )
+
+
+def test_sm120_110sm_dram_bound_decode_prefers_tc_over_simt():
+    pro5000 = DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell")
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    for n, k in ((336, 10240), (512, 2560)):
+        n_blocks = (n + 15) // 16
+        for rows in (1, 3, 6, 8, 16, 32):
+            q = replace(
+                query(),
+                max_rows=rows,
+                in_features=k,
+                out_features=n,
+                autotune_effort="default",
+            )
+            default = TUNING.default_config(q, pro5000)
+            selected = {cfg for _, cfg in TUNING.choices(q, pro5000)}
+            # Default must always belong to the default-effort candidate set.
+            assert default in selected
+            if rows <= 16:
+                assert default.backend == "tc"
+                assert n_blocks * default.split_k >= 96
+            else:
+                assert default.backend == "torch"
+            # All TC candidates on 110-SM DRAM-bound shapes must satisfy the 96-CTA floor.
+            tc_selected = {cfg for cfg in selected if cfg.backend == "tc"}
+            assert tc_selected
+            assert all(n_blocks * cfg.split_k >= 96 for cfg in tc_selected)
+            # Multi-row decode (M=2..32) prunes SIMT to avoid hot-L2 rows_per_tile=1 re-reads.
+            if rows >= 2:
+                assert not any(cfg.backend == "simt" for cfg in selected)
+            else:
+                assert any(cfg.backend == "simt" for cfg in selected)
+            # Audit restores SIMT candidates for inspection.
+            audit_selected = {
+                cfg
+                for _, cfg in TUNING.choices(
+                    replace(q, autotune_effort="audit"), pro5000
+                )
+            }
+            assert selected <= audit_selected
+            assert any(cfg.backend == "simt" for cfg in audit_selected)
+            # 48-SM GB10 remains unaffected and keeps SIMT candidates.
+            gb10_selected = {cfg for _, cfg in TUNING.choices(q, gb10)}
+            assert any(cfg.backend == "simt" for cfg in gb10_selected)

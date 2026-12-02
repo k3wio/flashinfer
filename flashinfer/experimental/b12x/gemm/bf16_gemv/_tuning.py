@@ -144,19 +144,33 @@ def _prefill_eligible(query):
     )
 
 
+def _device_sm_count(device) -> int | None:
+    return getattr(device, "sm_count", None) if device is not None else None
+
+
 def default_config(query, device):
+    sm_count = _device_sm_count(device)
     if (
-        device is not None
-        and device.sm_count >= 128
+        sm_count is not None
+        and sm_count >= 96
         and _tc_eligible(query)
         and query.max_rows <= 16
         and query.out_features <= 4096
     ):
         n_blocks = (query.out_features + 15) // 16
-        if n_blocks < device.sm_count // 2:
+        if n_blocks < sm_count // 2:
             tc_splits = _tc_split_k_candidates(query)
             if any(sk > 1 for sk in tc_splits):
-                target_ctas = min(96, device.sm_count // 2)
+                weight_bytes = query.in_features * query.out_features * 2
+                dram_floor = (
+                    96
+                    if (
+                        weight_bytes >= (1 << 20)
+                        and any(n_blocks * sk >= 96 for sk in tc_splits)
+                    )
+                    else 0
+                )
+                target_ctas = max(min(96, sm_count // 2), dram_floor)
                 best_sk = next(
                     (sk for sk in tc_splits if n_blocks * sk >= target_ctas),
                     tc_splits[-1],
@@ -189,9 +203,9 @@ def default_config(query, device):
         rows_per_tile == 8
         and query.max_rows <= 8
         and query.out_features >= 16384
-        and device is not None
-        and device.sm_count <= 64
-        and query.out_features // 8 >= device.sm_count
+        and sm_count is not None
+        and sm_count <= 64
+        and query.out_features // 8 >= sm_count
     ):
         block_threads = 256
     return GemvConfig(
@@ -202,11 +216,12 @@ def default_config(query, device):
 def _tc_split_k_candidates(query, device=None):
     from ._tensor_core import TC_SPLIT_K_VALUES, tc_chunk_k
 
+    sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
     max_ctas = (
-        max(96, 2 * int(device.sm_count))
-        if (device is not None and device.sm_count <= 64)
+        max(96, 2 * int(sm_count))
+        if (sm_count is not None and sm_count <= 64)
         else 1024
     )
     cands = []
@@ -321,17 +336,26 @@ def _parameters(query, device):
             and choice["split_k"] == 1
         )
 
+    sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
     weight_bytes = query.in_features * query.out_features * 2
+    high_sm_dram = (
+        sm_count is not None
+        and sm_count >= 96
+        and weight_bytes >= (1 << 20)
+    )
     min_dram_ctas = (
         96
-        if (
-            device is not None
-            and device.sm_count >= 128
-            and weight_bytes >= (1 << 20)
-            and any(n_blocks * sk >= 96 for sk in tc_splits)
-        )
+        if (high_sm_dram and any(n_blocks * sk >= 96 for sk in tc_splits))
         else 0
+    )
+    tc_prefers_over_simt = (
+        high_sm_dram
+        and _tc_eligible(query)
+        and 2 <= query.max_rows <= 32
+        and query.out_features <= 4096
+        and n_blocks < sm_count // 2
+        and any(sk > 1 for sk in tc_splits)
     )
 
     prefill_large = (
@@ -360,9 +384,11 @@ def _parameters(query, device):
         # TC-GEMV is eligible, hot-L2 benchmarking over-favors cuBLASLt
         # two-kernel split-K which is slower in cold DRAM across 93 layers.
         # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
-        # Similarly, on >=128-SM GPUs, DRAM-bound weights (>=1 MiB) need at
-        # least 96 CTAs to hide GDDR7 latency; hot-L2 tuning otherwise picks
-        # under-occupied split_k (e.g. 48 CTAs for router N=384).
+        # Similarly, on >=96-SM GPUs (RTX PRO 5000 110 SMs / PRO 6000 188 SMs),
+        # DRAM-bound weights (>=1 MiB) need at least 96 CTAs to hide GDDR7
+        # latency; hot-L2 tuning otherwise picks under-occupied split_k (e.g.
+        # 48 CTAs for router N=384) or multi-wave SIMT (rows_per_tile=1) which
+        # re-reads weights with evict_first up to M times in cold DRAM.
         efficiency_predicates=(
             lambda choice: (
                 (choice["backend"] != "mma" or _mma_preferred(query))
@@ -387,6 +413,16 @@ def _parameters(query, device):
                     choice["backend"] == "tc"
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
+                )
+                and not (
+                    choice["backend"] == "simt"
+                    and tc_prefers_over_simt
+                )
+                and not (
+                    choice["backend"] == "simt"
+                    and high_sm_dram
+                    and 2 <= query.max_rows <= 32
+                    and choice["rows_per_tile"] < min(query.max_rows, 8)
                 )
             ),
         ),
@@ -424,7 +460,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=21,
+    candidate_contract_version=22,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
