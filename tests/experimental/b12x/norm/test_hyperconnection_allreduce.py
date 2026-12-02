@@ -9,6 +9,7 @@ from b12x.norm import hyperconnection as hc
 from b12x.norm.hyperconnection._allreduce_combine_norm import (
     GR_ALLREDUCE_MAX_TOKENS,
     ClusterGrAllReduceCombineNorm,
+    _default_gr_cluster_size,
     _is_legal_gr_cluster_size,
     _safe_gr_cluster_size,
     supports_fused_allreduce_combine_norm,
@@ -31,6 +32,9 @@ def test_gr_cluster_size_legality_and_clamping():
     assert not _is_legal_gr_cluster_size(320, 3)
     assert not _is_legal_gr_cluster_size(320, 0)
 
+    # Default selector keeps single-CTA rows (cs=1) when hidden fits in one CTA (<= 1024 packs)
+    for m in (1, 2, 4, 8, 16, 64):
+        assert _default_gr_cluster_size(m, 2560) == 1
     # Clamping against 110 SMs (RTX PRO 5000 Blackwell)
     assert _safe_gr_cluster_size(1, 4, 110, hidden=2560) == 4
     assert _safe_gr_cluster_size(4, 4, 110, hidden=2560) == 4
@@ -182,12 +186,16 @@ def test_reference_fused_allreduce_combine_norm_parity_and_steering():
 
 def _tp2_worker(rank: int, world_size: int, port: int, cases: list[dict], results):
     import torch.distributed as dist
-    from b12x.comm import pcie
+    from datetime import timedelta
+    import traceback
+
+    from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReducePool
     from b12x.norm.hyperconnection import (
         compile_fused_allreduce_combine_norm,
         oneshot_channel_sentinel_params,
         supports_fused_allreduce_combine_norm,
     )
+    from b12x.preparation import load_programs
 
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -196,15 +204,20 @@ def _tp2_worker(rank: int, world_size: int, port: int, cases: list[dict], result
         init_method=f"tcp://127.0.0.1:{port}",
         rank=rank,
         world_size=world_size,
+        timeout=timedelta(seconds=120),
     )
+    pool = None
     try:
-        runtime = pcie.AllReduce(
-            group=dist.group.WORLD,
+        max_bytes = max(2 * 1024 * 1024, 128 * 2560 * 2)
+        pool = PCIeOneshotAllReducePool.from_process_group(
+            process_group=dist.group.WORLD,
             device=device,
-            max_tokens=64,
-            hidden_size=2560,
+            max_input_bytes=max_bytes,
+            max_size=max_bytes,
         )
-        channel = runtime.for_stream()
+        eager_channel_id = "fused-gr-eager"
+        pool.prepare_channels((eager_channel_id,))
+        channel = pool.for_stream(channel_id=eager_channel_id)
         for idx, case in enumerate(cases):
             tokens = case["tokens"]
             hidden = 2560
@@ -261,6 +274,8 @@ def _tp2_worker(rank: int, world_size: int, port: int, cases: list[dict], result
                 slot_bias=0,
                 release_dependents=False,
             )
+            load_programs(runner)
+            dist.barrier()
             (
                 peer_addr,
                 sig_addr,
@@ -287,6 +302,7 @@ def _tp2_worker(rank: int, world_size: int, port: int, cases: list[dict], result
                 stream=torch.cuda.current_stream(device),
             )
             torch.cuda.synchronize(device)
+            dist.barrier()
 
             comb_ref, norm_ref = hc.reference.fused_allreduce_combine_norm(
                 x_all,
@@ -309,10 +325,111 @@ def _tp2_worker(rank: int, world_size: int, port: int, cases: list[dict], result
                 torch.testing.assert_close(
                     normalized.cpu(), norm_ref, rtol=2e-2, atol=2e-2
                 )
+
+        # Also verify CUDA graph capture and 4 replays across Lamport double-buffer epochs.
+        channel_id = "fused-gr-graph-8"
+        pool.prepare_channels((channel_id,))
+        tokens, hidden = 8, 2560
+        graph_runner = compile_fused_allreduce_combine_norm(
+            rank,
+            hidden,
+            world_size,
+            rank,
+            1e-6,
+            torch.float32,
+            zero_centered=False,
+            emit_norm=True,
+            has_addend=True,
+            has_steering=True,
+            device_slot_selection=True,
+            slot_bias=0,
+            release_dependents=True,
+        )
+        load_programs(graph_runner)
+        x_g = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+        a_g = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+        state_g = torch.zeros((tokens, 4 * hidden), dtype=torch.bfloat16, device=device)
+        packed_g = torch.zeros((tokens, 336), dtype=torch.bfloat16, device=device)
+        logits_g = packed_g[:, 320:324]
+        nw_g = torch.ones((4 * hidden,), dtype=torch.float32, device=device)
+        basis_g = _orthonormal_rank2(hidden, seed=777).to(device)
+        tscale_g = torch.tensor(
+            [0.0 if i % 2 == 0 else 1.0 for i in range(tokens)],
+            dtype=torch.float32,
+            device=device,
+        ).unsqueeze(1)
+        comb_g = torch.empty_like(state_g)
+        norm_g = torch.empty_like(state_g)
+        graph = torch.cuda.CUDAGraph()
+        dist.barrier()
+        with pool.capture(channel_id=channel_id) as cap_channel:
+            with torch.cuda.graph(graph):
+                p_addr, s_addr, sp, rp, dev_sel, bias = oneshot_channel_sentinel_params(
+                    cap_channel, capturing=True
+                )
+                assert dev_sel is True and bias == 0
+                graph_runner(
+                    p_addr,
+                    s_addr,
+                    x_g,
+                    state_g,
+                    logits_g,
+                    comb_g,
+                    norm_weight=nw_g,
+                    normalized=norm_g,
+                    shard_packs=sp,
+                    payload_ready_region_packs=rp,
+                    input_addend=a_g,
+                    steering_basis=basis_g,
+                    steering_token_scale=tscale_g,
+                    steering_strength=0.6,
+                    stream=torch.cuda.current_stream(device),
+                )
+        for step in range(4):
+            gen = torch.Generator(device="cpu").manual_seed(900 + step)
+            x_all = [
+                torch.randn(tokens, hidden, generator=gen, dtype=torch.bfloat16)
+                for _ in range(world_size)
+            ]
+            a_all = [
+                torch.randn(tokens, hidden, generator=gen, dtype=torch.bfloat16)
+                for _ in range(world_size)
+            ]
+            state_cpu = torch.randn(tokens, 4 * hidden, generator=gen, dtype=torch.bfloat16)
+            packed_cpu = torch.randn(tokens, 336, generator=gen, dtype=torch.bfloat16)
+            nw_cpu = torch.randn(4 * hidden, generator=gen, dtype=torch.float32)
+            x_g.copy_(x_all[rank])
+            a_g.copy_(a_all[rank])
+            state_g.copy_(state_cpu)
+            packed_g.copy_(packed_cpu)
+            nw_g.copy_(nw_cpu)
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize(device)
+            comb_ref, norm_ref = hc.reference.fused_allreduce_combine_norm(
+                x_all,
+                state_cpu,
+                packed_cpu[:, 320:324],
+                nw_cpu,
+                streams=4,
+                eps=1e-6,
+                zero_centered=False,
+                emit_norm=True,
+                rank_addends=a_all,
+                steering_basis=basis_g.cpu(),
+                steering_token_scale=tscale_g.cpu(),
+                steering_strength=0.6,
+            )
+            torch.testing.assert_close(comb_g.cpu(), comb_ref, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(norm_g.cpu(), norm_ref, rtol=2e-2, atol=2e-2)
+
         results.put((rank, None))
-    except BaseException as exc:
-        results.put((rank, repr(exc)))
+    except BaseException:
+        results.put((rank, traceback.format_exc()))
     finally:
+        if pool is not None:
+            pool.close()
         dist.destroy_process_group()
 
 

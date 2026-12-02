@@ -97,17 +97,18 @@ def test_gate_mxfp8_cuda_matches_reference(implementation: str, rows: int):
             invocation=FrozenMapping({"emit_mxfp8": True}),
             override=config,
         )
-        session.declare(
-            plan.request(
-                name=f"gate_mxfp8_{implementation}_{rows}",
-                prepare_call=lambda state: PreparedCall(
-                    run=lambda: state.run_mxfp8(
-                        source, weight, normalized, out, a_values, a_scales, workspace
-                    )
+        session.prepare(
+            (
+                plan.request(
+                    name=f"gate_mxfp8_{implementation}_{rows}",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run_mxfp8(
+                            source, weight, normalized, out, a_values, a_scales, workspace
+                        )
+                    ),
                 ),
             )
         )
-        session.tune()
         gate.run_mxfp8(
             source,
             weight,
