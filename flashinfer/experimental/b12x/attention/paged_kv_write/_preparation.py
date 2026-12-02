@@ -18,12 +18,25 @@ from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._tuning import PagedKVWriteQuery, TUNING
 
 
-def _operands(fp8):
+def _normalize_kv_dtype(kv_dtype) -> str:
+    name = str(kv_dtype).removeprefix("torch.")
+    if name == "uint8":
+        return "nvfp4"
+    return name
+
+
+def _cache_last_dim(head_dim: int, kv_dtype: str) -> int:
+    if kv_dtype == "nvfp4":
+        return head_dim // 2 + head_dim // 16
+    return head_dim
+
+
+def _operands(byte_cache: bool):
     return (
         ("key", 3, cutlass.BFloat16, 16),
         ("value", 3, cutlass.BFloat16, 16),
-        ("k_cache", 4, cutlass.Uint8 if fp8 else cutlass.BFloat16, 16),
-        ("v_cache", 4, cutlass.Uint8 if fp8 else cutlass.BFloat16, 16),
+        ("k_cache", 4, cutlass.Uint8 if byte_cache else cutlass.BFloat16, 16),
+        ("v_cache", 4, cutlass.Uint8 if byte_cache else cutlass.BFloat16, 16),
         ("slot_mapping", 1, cutlass.Int64, 8),
         ("k_scale", 1, cutlass.Float32, 4),
         ("v_scale", 1, cutlass.Float32, 4),
@@ -36,6 +49,8 @@ def compile_writer(payload, ordinal):
 
     q = PagedKVWriteQuery(**dict(payload))
     fp8 = q.kv_dtype == "float8_e4m3fn"
+    nvfp4 = q.kv_dtype == "nvfp4"
+    byte_cache = fp8 or nvfp4
     operands = tuple(
         make_fake_tensor(
             dtype,
@@ -43,7 +58,7 @@ def compile_writer(payload, ordinal):
             tuple(cute.sym_int(64) for _ in range(rank - 1)) + (1,),
             assumed_align=align,
         )
-        for _, rank, dtype, align in _operands(fp8)
+        for _, rank, dtype, align in _operands(byte_cache)
     )
     with torch.cuda.device(ordinal):
         return b12x_compile(
@@ -53,13 +68,14 @@ def compile_writer(payload, ordinal):
                 head_dim_v=q.head_dim_v,
                 page_size=q.page_size,
                 kv_fp8=fp8,
+                kv_nvfp4=nvfp4,
             ),
             *operands,
             cutlass.Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "attention.paged_kv_write",
-                1,
+                2,
                 (q.num_kv_heads, q.head_dim_k, q.head_dim_v, q.page_size, q.kv_dtype),
             ),
         )
@@ -105,6 +121,8 @@ class PreparedPagedKVWrite:
     ):
         q = self.query
         fp8 = q.kv_dtype == "float8_e4m3fn"
+        nvfp4 = q.kv_dtype == "nvfp4"
+        byte_cache = fp8 or nvfp4
         tensors = dict(
             key=key,
             value=value,
@@ -112,7 +130,7 @@ class PreparedPagedKVWrite:
             v_cache=v_cache,
             slot_mapping=slot_mapping,
         )
-        for name, rank, _, align in _operands(fp8)[:5]:
+        for name, rank, _, align in _operands(byte_cache)[:5]:
             _check_layout(
                 name, tensors[name], device=self.device, rank=rank, align=align
             )
@@ -130,10 +148,16 @@ class PreparedPagedKVWrite:
                 raise ValueError(f"{name} must be BF16 [T, {q.num_kv_heads}, {dim}]")
             if rows.shape[0] < tokens:
                 raise ValueError(f"{name} has fewer rows than slot_mapping")
-        allowed = (torch.float8_e4m3fn, torch.uint8) if fp8 else (torch.bfloat16,)
+        allowed = (
+            (torch.uint8,)
+            if nvfp4
+            else (torch.float8_e4m3fn, torch.uint8)
+            if fp8
+            else (torch.bfloat16,)
+        )
         for name, cache, dim in (
-            ("k_cache", k_cache, q.head_dim_k),
-            ("v_cache", v_cache, q.head_dim_v),
+            ("k_cache", k_cache, _cache_last_dim(q.head_dim_k, q.kv_dtype)),
+            ("v_cache", v_cache, _cache_last_dim(q.head_dim_v, q.kv_dtype)),
         ):
             if tuple(cache.shape[1:]) != (q.page_size, q.num_kv_heads, dim):
                 raise ValueError(f"{name} geometry differs from preparation")
@@ -151,16 +175,24 @@ class PreparedPagedKVWrite:
             tensors["k_cache"] = k_cache.view(torch.uint8)
             tensors["v_cache"] = v_cache.view(torch.uint8)
         else:
-            unused = self.dummy_scale if dummy_scale is None else dummy_scale
+            unused = (
+                dummy_scale
+                if dummy_scale is not None
+                else k_scale
+                if (nvfp4 and k_scale is not None)
+                else self.dummy_scale
+            )
             if unused is None or unused.dtype != torch.float32 or unused.numel() != 1:
-                raise ValueError("BF16 cache write requires one float32 placeholder")
+                raise ValueError(
+                    "BF16/NVFP4 cache write requires one float32 placeholder"
+                )
             unused = unused.reshape(1)
             _check_layout("dummy_scale", unused, device=self.device, rank=1, align=4)
             tensors["k_scale"] = tensors["v_scale"] = unused
         if not tokens:
             return
         args = []
-        for name, _, dtype, align in _operands(fp8):
+        for name, _, dtype, align in _operands(byte_cache):
             tensor = tensors[name]
             converted = from_dlpack(tensor, assumed_align=align)
             converted.element_type = dtype
@@ -183,7 +215,7 @@ def make_plan(caps, *, invocation=None, override=None):
         head_dim_k=caps.head_dim_k,
         head_dim_v=caps.head_dim_v,
         page_size=caps.page_size,
-        kv_dtype=str(caps.kv_dtype).removeprefix("torch."),
+        kv_dtype=_normalize_kv_dtype(caps.kv_dtype),
         caller_owned_placeholders=bool(caps.caller_owned_placeholders),
     )
     device = torch.device(caps.device)

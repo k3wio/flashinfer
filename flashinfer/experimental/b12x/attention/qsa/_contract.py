@@ -59,6 +59,27 @@ def _canonical_device(device: torch.device | str) -> torch.device:
     return result
 
 
+def _normalize_kv_dtype(kv_dtype: torch.dtype | str) -> torch.dtype:
+    if isinstance(kv_dtype, str):
+        name = kv_dtype.removeprefix("torch.")
+        if name == "bfloat16":
+            return torch.bfloat16
+        if name == "float8_e4m3fn":
+            return torch.float8_e4m3fn
+        if name in ("nvfp4", "uint8"):
+            return torch.uint8
+        raise TypeError("QSA main KV cache dtype must be BF16, FP8 E4M3FN, or NVFP4")
+    if kv_dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.uint8):
+        return kv_dtype
+    raise TypeError("QSA main KV cache dtype must be BF16, FP8 E4M3FN, or NVFP4")
+
+
+def _kv_cache_head_dim(head_dim: int, kv_dtype: torch.dtype) -> int:
+    if kv_dtype == torch.uint8:
+        return int(head_dim) // 2 + int(head_dim) // 16
+    return int(head_dim)
+
+
 @dataclass(frozen=True, kw_only=True)
 class CacheRequirements:
     """Pure per-page shapes and byte layout required by QSA cache storage."""
@@ -98,7 +119,7 @@ def cache_requirements(
     position_axes: int = 1,
     max_speculative_tokens: int = 0,
     dtype: torch.dtype = torch.bfloat16,
-    kv_dtype: torch.dtype = torch.bfloat16,
+    kv_dtype: torch.dtype | str = torch.bfloat16,
 ) -> CacheRequirements:
     """Describe QSA cache storage without requiring a device or pool capacity.
 
@@ -122,10 +143,11 @@ def cache_requirements(
             raise ValueError(f"{name} must be positive")
     if dtype != torch.bfloat16:
         raise TypeError("QSA query and selector-cache dtype must be torch.bfloat16")
-    if kv_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-        raise TypeError("QSA main KV cache dtype must be BF16 or FP8 E4M3FN")
+    kv_dtype = _normalize_kv_dtype(kv_dtype)
     if not _is_power_of_two(head_dim) or int(head_dim) < 16:
         raise ValueError("head_dim must be a power of two at least 16")
+    if kv_dtype == torch.uint8 and (_kv_cache_head_dim(head_dim, kv_dtype) % 16):
+        raise ValueError("NVFP4 QSA head_dim must produce 16-byte aligned packed rows")
     if not _is_power_of_two(index_head_dim):
         raise ValueError("index_head_dim must be a power of two")
     if int(main_page_size) % int(compress_ratio):
@@ -159,7 +181,11 @@ def cache_requirements(
     kv_element_nbytes = kv_dtype.itemsize
     int64_nbytes = torch.int64.itemsize
     compressed_page_size = int(main_page_size) // ratio
-    main_page_shape = (int(main_page_size), int(kv_heads), int(head_dim))
+    main_page_shape = (
+        int(main_page_size),
+        int(kv_heads),
+        _kv_cache_head_dim(int(head_dim), kv_dtype),
+    )
     main_page_nbytes = math.prod(main_page_shape) * kv_element_nbytes
     compressed_page_shape = (compressed_page_size, int(index_head_dim))
     compressed_page_nbytes = math.prod(compressed_page_shape) * element_nbytes
@@ -246,7 +272,7 @@ class Caps:
     mrope_interleaved: bool = False
     rms_norm_eps: float = 1e-6
     dtype: torch.dtype = torch.bfloat16
-    kv_dtype: torch.dtype = torch.bfloat16
+    kv_dtype: torch.dtype | str = torch.bfloat16
     dcp_size: int = 1
     dcp_rank: int = 0
     cp_kv_cache_interleave_size: int = 1
@@ -315,8 +341,7 @@ class Caps:
             )
         if self.dtype != torch.bfloat16:
             raise TypeError("QSA query and selector-cache dtype must be torch.bfloat16")
-        if self.kv_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-            raise TypeError("QSA main KV cache dtype must be BF16 or FP8 E4M3FN")
+        object.__setattr__(self, "kv_dtype", _normalize_kv_dtype(self.kv_dtype))
         if int(self.index_kv_heads) != 1:
             raise ValueError("QSA requires exactly one index KV head")
         if int(self.q_heads) % int(self.kv_heads):
@@ -416,6 +441,10 @@ class Caps:
     @property
     def selection_width(self) -> int:
         return self.cache_requirements.selection_width
+
+    @property
+    def kv_cache_head_dim(self) -> int:
+        return _kv_cache_head_dim(int(self.head_dim), self.kv_dtype)
 
     @property
     def raw_ring_capacity(self) -> int:
@@ -1049,13 +1078,13 @@ def _canonical_abi(caps: Caps) -> FrozenMapping:
             caps.num_main_cache_pages,
             caps.main_page_size,
             caps.kv_heads,
-            caps.head_dim,
+            caps.kv_cache_head_dim,
         ),
         "main_v_cache": (
             caps.num_main_cache_pages,
             caps.main_page_size,
             caps.kv_heads,
-            caps.head_dim,
+            caps.kv_cache_head_dim,
         ),
         "main_block_table": (caps.max_batch, caps.main_table_width),
         "compressed_k_cache": (
@@ -1383,7 +1412,7 @@ def compile_qsa(
                 caps.num_main_cache_pages,
                 caps.main_page_size,
                 caps.kv_heads,
-                caps.head_dim,
+                caps.kv_cache_head_dim,
             ),
             caps.kv_dtype,
             "main_k_cache",
@@ -1972,11 +2001,11 @@ def _bind_materialized(
     if main_k_cache.ndim != 4 or tuple(main_k_cache.shape[1:]) != (
         int(caps.main_page_size),
         int(caps.kv_heads),
-        int(caps.head_dim),
+        int(caps.kv_cache_head_dim),
     ):
         raise ValueError(
             "main_k_cache must have shape "
-            f"[pages, {caps.main_page_size}, {caps.kv_heads}, {caps.head_dim}]"
+            f"[pages, {caps.main_page_size}, {caps.kv_heads}, {caps.kv_cache_head_dim}]"
         )
     if not 0 < int(main_k_cache.shape[0]) <= int(caps.num_main_cache_pages):
         raise ValueError("main_k_cache page count exceeds planned capacity")

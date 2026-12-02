@@ -168,8 +168,8 @@ def _validate_query(
     _validate_score_workspace_bytes(query.score_workspace_bytes)
     if query.q_dtype != "bfloat16":
         raise ValueError("QSA requires BF16 queries")
-    if query.kv_dtype not in ("bfloat16", "float8_e4m3fn"):
-        raise ValueError("QSA requires BF16 or FP8 E4M3 KV storage")
+    if query.kv_dtype not in ("bfloat16", "float8_e4m3fn", "uint8"):
+        raise ValueError("QSA requires BF16, FP8 E4M3, or NVFP4 (uint8) KV storage")
     selection_width = int(query.budget) + int(query.compress_ratio) - 1
     if not is_qwen_geometry(
         q_heads=int(query.q_heads),

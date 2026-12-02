@@ -74,12 +74,15 @@ def _validate_launch(
     pages, page_size, kv_heads, cache_dim = map(int, key_cache.shape)
     if pages <= 0 or page_size <= 0 or kv_heads <= 0:
         raise ValueError("key_cache dimensions must be positive")
-    if cache_dim != head_dim:
+    if key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.uint8):
+        raise TypeError("key_cache must be BF16, FP8 E4M3FN, or NVFP4 (uint8)")
+    expected_cache_dim = (
+        head_dim // 2 + head_dim // 16 if key_cache.dtype == torch.uint8 else head_dim
+    )
+    if cache_dim != expected_cache_dim:
         raise ValueError("key_cache head dimension must match query")
     if q_heads % kv_heads:
         raise ValueError("q_heads must be divisible by kv_heads")
-    if key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-        raise TypeError("key_cache must be BF16 or FP8 E4M3FN")
     if value_cache.shape != key_cache.shape or value_cache.dtype != key_cache.dtype:
         raise ValueError("value_cache must match the key_cache shape and dtype")
     _require_unit_inner_stride(key_cache, "key_cache")
@@ -370,6 +373,7 @@ def launch_sparse_paged_gqa(
             Float32,
             Int32,
             Int64,
+            Uint8,
             _fake_pointer,
             _pointer,
             current_cuda_stream,
@@ -379,7 +383,13 @@ def launch_sparse_paged_gqa(
         direct = rows > split_row_limit(int(key_cache.shape[2]))
         raw = _prepared["direct" if direct else "split"]
         request_id_type = Int32 if request_ids.dtype == torch.int32 else Int64
-        kv_type = Float8E4M3FN if key_cache.dtype == torch.float8_e4m3fn else BFloat16
+        kv_type = (
+            Uint8
+            if key_cache.dtype == torch.uint8
+            else Float8E4M3FN
+            if key_cache.dtype == torch.float8_e4m3fn
+            else BFloat16
+        )
         run_compiled(
             raw,
             (
