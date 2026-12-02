@@ -73,6 +73,14 @@ def _is_legal_gr_cluster_size(packs: int, cluster_size: int) -> bool:
     return 0 < threads <= 1024
 
 
+def _default_gr_cluster_size(tokens: int, hidden: int) -> int:
+    """Prefer single-CTA rows when the hidden dimension fits inside one CTA (<= 1024 packs)."""
+    packs = int(hidden) // 8
+    if _is_legal_gr_cluster_size(packs, 1):
+        return 1
+    return cluster_allreduce_cluster_size(tokens)
+
+
 def _safe_gr_cluster_size(
     tokens: int,
     requested_cs: int,
@@ -136,7 +144,7 @@ def supports_fused_allreduce_combine_norm(
         return False
     packs = hidden_i // 8
     eff_cs = (
-        cluster_allreduce_cluster_size(max_tokens_i)
+        _default_gr_cluster_size(max_tokens_i, hidden_i)
         if cluster_size is None
         else int(cluster_size)
     )
@@ -359,6 +367,8 @@ class ClusterGrAllReduceCombineNorm:
 
         xw = cute.make_rmem_tensor((4,), Uint32)
         rw_buf = cute.make_rmem_tensor((4, 4), Uint32)
+        logit_row_base = Int64(row) * logit_stride
+        scales = cute.make_rmem_tensor((4,), Float32)
 
         if active:
             local_words = ld_global_v4_u32(x_base + boff)
@@ -391,11 +401,14 @@ class ClusterGrAllReduceCombineNorm:
                         dst_addr, self_enc0, self_enc1, self_enc2, self_enc3
                     )
 
-                # Overlap 4-stream residual preload while PCIe TLPs are in flight.
+                # Overlap 4-stream residual preload and injection scale computation while PCIe TLPs are in flight.
                 for s in cutlass.range_constexpr(4):
                     rw = ld_global_v4_u32(state_base + Int64(s) * row_bytes + boff)
                     for wd in cutlass.range_constexpr(4):
                         rw_buf[s, wd] = rw[wd]
+                    scales[s] = Float32(2.0) * _sigmoid_f32(
+                        Float32(logits_t[logit_row_base + Int64(s)]) / Float32(4.0)
+                    )
 
                 local_base = Int64(slot_table[self.rank]) + region_bytes
                 incoming_words = cute.make_rmem_tensor((self.world_size, 4), Uint32)
@@ -458,6 +471,9 @@ class ClusterGrAllReduceCombineNorm:
                     rw = ld_global_v4_u32(state_base + Int64(s) * row_bytes + boff)
                     for wd in cutlass.range_constexpr(4):
                         rw_buf[s, wd] = rw[wd]
+                    scales[s] = Float32(2.0) * _sigmoid_f32(
+                        Float32(logits_t[logit_row_base + Int64(s)]) / Float32(4.0)
+                    )
 
                 if owner == Int32(self.rank):
                     incoming_words = cute.make_rmem_tensor((self.world_size, 4), Uint32)
@@ -607,16 +623,6 @@ class ClusterGrAllReduceCombineNorm:
                     cute.arch.sync_threads()
 
         # Step C: 4-stream GR residual injection: R_s = BF16(state_s + 2*sigmoid(logit_s/4)*y).
-        logit_row_base = Int64(row) * logit_stride
-        scales = cute.make_rmem_tensor((4,), Float32)
-        for s in cutlass.range_constexpr(4):
-            sc = Float32(0.0)
-            if lane == Int32(0):
-                sc = Float32(2.0) * _sigmoid_f32(
-                    Float32(logits_t[logit_row_base + Int64(s)]) / Float32(4.0)
-                )
-            scales[s] = Float32(cute.arch.shuffle_sync(sc, Int32(0)))
-
         sq = cute.make_rmem_tensor((4,), Float32)
         for s in cutlass.range_constexpr(4):
             sq[s] = Float32(0.0)
@@ -819,7 +825,7 @@ def compile_fused_allreduce_combine_norm(
         req_cs = (
             int(cluster_size)
             if cluster_size is not None
-            else cluster_allreduce_cluster_size(sample_tokens)
+            else _default_gr_cluster_size(sample_tokens, hidden)
         )
         cs = _safe_gr_cluster_size(sample_tokens, req_cs, None, hidden=hidden)
         resolved_t = (
@@ -974,7 +980,7 @@ def compile_fused_allreduce_combine_norm(
         requested_cs = (
             int(cluster_size)
             if cluster_size is not None
-            else cluster_allreduce_cluster_size(tokens)
+            else _default_gr_cluster_size(tokens, hidden)
         )
         state_device = getattr(state, "device", None)
         sm_device = (
