@@ -19,6 +19,12 @@ from ._preparation import plan, invocation_from_tensors
 from ._tuning import GdnConfig, GdnQuery
 from ._commit import KdaCommitBinding, bind_kda_commit, run_kda_commit
 from ._fused_verify import KdaFusedVerifyQuery, plan_kda_fused_verify
+from ._qwen_fused_verify import (
+    QwenFusedVerifyQuery,
+    is_qwen_fused_verify_supported,
+    plan_qwen_fused_verify,
+    qwen_gdn_fused_verify_out,
+)
 from ._kernels import _gdn_decode_op as gdn_decode_out
 
 
@@ -79,13 +85,17 @@ __all__ = [
     "KdaCommitBinding",
     "KdaFusedVerifyQuery",
     "Plan",
+    "QwenFusedVerifyQuery",
     "bind",
     "bind_kda",
     "bind_kda_commit",
     "gdn_decode_out",
+    "is_qwen_fused_verify_supported",
     "is_supported",
     "plan",
     "plan_kda_fused_verify",
+    "plan_qwen_fused_verify",
+    "qwen_gdn_fused_verify_out",
     "invocation_from_tensors",
     "reference",
     "run",
