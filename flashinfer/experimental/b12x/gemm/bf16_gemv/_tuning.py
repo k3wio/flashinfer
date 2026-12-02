@@ -154,7 +154,10 @@ def default_config(query, device):
         sm_count is not None
         and sm_count >= 96
         and _tc_eligible(query)
-        and query.max_rows <= 16
+        and (
+            query.max_rows <= 16
+            or (query.max_rows <= 32 and not _torch_eligible(query))
+        )
         and query.out_features <= 4096
     ):
         n_blocks = (query.out_features + 15) // 16
@@ -187,6 +190,11 @@ def default_config(query, device):
     ):
         return GemvConfig(backend="mma")
     rows_per_tile = 8
+    high_sm_dram = (
+        sm_count is not None
+        and sm_count >= 96
+        and query.in_features * query.out_features * 2 >= (1 << 20)
+    )
     if (
         query.source_dtype == query.weight_dtype == "bfloat16"
         and query.in_features == 5120
@@ -196,6 +204,7 @@ def default_config(query, device):
         and query.source_aligned
         and query.weight_contiguous
         and query.weight_aligned
+        and not (high_sm_dram and query.max_rows >= 5)
     ):
         rows_per_tile = 2 if query.out_features == 32 else 4
     block_threads = 128

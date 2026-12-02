@@ -300,3 +300,43 @@ def test_sm120_110sm_dram_bound_decode_prefers_tc_over_simt():
             # 48-SM GB10 remains unaffected and keeps SIMT candidates.
             gb10_selected = {cfg for _, cfg in TUNING.choices(q, gb10)}
             assert any(cfg.backend == "simt" for cfg in gb10_selected)
+
+
+def test_sm120_high_sm_dram_default_always_in_choices_on_edge_cases(monkeypatch):
+    from b12x.gemm.bf16_gemv import _tuning as gemv_tuning
+
+    pro5000 = DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell")
+    pro6000 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    # 1. Non-TC-eligible DRAM-bound shape (bias_dtype='bfloat16', K=5120, N=384/512, M=1..8)
+    for dev in (pro5000, pro6000):
+        for n in (384, 512):
+            for rows in (1, 4, 5, 8):
+                q = replace(
+                    query(),
+                    max_rows=rows,
+                    in_features=5120,
+                    out_features=n,
+                    bias_dtype="bfloat16",
+                    autotune_effort="default",
+                )
+                default = TUNING.default_config(q, dev)
+                selected = {cfg for _, cfg in TUNING.choices(q, dev)}
+                assert default in selected
+
+    # 2. TC-eligible M=17..32 when torch backend is unavailable
+    monkeypatch.setattr(gemv_tuning, "_torch_eligible", lambda _q: False)
+    for dev in (pro5000, pro6000):
+        for rows in (17, 24, 32):
+            q = replace(
+                query(),
+                max_rows=rows,
+                in_features=10240,
+                out_features=336,
+                output_dtype="float32",
+                autotune_effort="default",
+            )
+            default = TUNING.default_config(q, dev)
+            selected = {cfg for _, cfg in TUNING.choices(q, dev)}
+            assert default.backend == "tc"
+            assert default in selected
