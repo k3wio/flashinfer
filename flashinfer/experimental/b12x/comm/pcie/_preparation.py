@@ -11,6 +11,14 @@ from ._tuning import PAIRWISE_THREADS, PAIRWISE_BLOCKS, PcieConfig, PcieQuery, T
 
 from ._collective_tuning import CollectiveConfig
 
+__b12x_source_dependencies__ = (
+    "b12x.comm.pcie._oneshot_preparation",
+    "b12x.comm.pcie._dma_preparation",
+    "b12x.comm.pcie._twoshot_preparation",
+    "b12x.comm.pcie._dcp_preparation",
+    "b12x.comm.pcie._owner_preparation",
+)
+
 
 _OWNER_SURFACES = frozenset(
     (

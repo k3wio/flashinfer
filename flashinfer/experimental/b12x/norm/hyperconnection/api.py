@@ -9,6 +9,16 @@ from b12x.preparation.types import require_prepared
 from ..._lib.gating import has_cutlass_dsl, has_triton
 from . import reference
 from . import _kernels
+from ._allreduce_combine_norm import (
+    GR_ALLREDUCE_CLUSTER_SIZES,
+    GR_ALLREDUCE_MAX_TOKENS,
+    GR_ALLREDUCE_STREAMS,
+    GR_ALLREDUCE_WORLD_SIZES,
+    ClusterGrAllReduceCombineNorm,
+    compile_fused_allreduce_combine_norm,
+    oneshot_channel_sentinel_params,
+    supports_fused_allreduce_combine_norm,
+)
 from ._impl import HyperConnectionBinding as Binding
 from ._impl import HyperConnectionCaps as Caps
 from ._preparation import plan_hyperconnection as plan
@@ -197,6 +207,14 @@ __all__ = [
     "run_relu2",
     "run_add",
     "run_sigmoid",
+    "GR_ALLREDUCE_CLUSTER_SIZES",
+    "GR_ALLREDUCE_MAX_TOKENS",
+    "GR_ALLREDUCE_STREAMS",
+    "GR_ALLREDUCE_WORLD_SIZES",
+    "ClusterGrAllReduceCombineNorm",
+    "compile_fused_allreduce_combine_norm",
+    "oneshot_channel_sentinel_params",
+    "supports_fused_allreduce_combine_norm",
     "reference",
     "is_supported",
 ]
