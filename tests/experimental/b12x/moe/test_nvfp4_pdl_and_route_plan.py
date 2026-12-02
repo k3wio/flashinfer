@@ -150,6 +150,62 @@ def test_dynamic_workspace_packs_launch_control_words_contiguously():
         assert spec.shape == (1,)
 
 
+def test_unplanned_nvfp4_n320_workspace_and_plan_agree_on_separate_w13_halves():
+    # Unplanned dynamic decode_config (dynamic_tile_m=None) on N=320, E=512,
+    # M=2048 (40 routed rows/expert, in the [36, 96) M64 band):
+    # - standard modelopt weights (csf_inline_scales=False) use separate w13 halves -> tile_m=64
+    # - csf_inline_scales=True keeps combined halves -> tile_m=32
+    unplanned = _tuning.MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=0,
+        dynamic_tile_m=None,
+        dynamic_route_mode="grouped",
+    )
+    for csf_inline, expected_tile_m in ((False, 64), (True, 32)):
+        weight_plan = _impl.plan_b12x_fp4_moe_weights(
+            quant_modes="nvfp4",
+            source_format="modelopt_nvfp4",
+            activation="silu",
+            params_dtype=torch.bfloat16,
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            csf_inline_scales=csf_inline,
+        )
+        tp_plan = _impl.plan_tp_moe_execution(
+            num_tokens=2048,
+            num_topk=10,
+            device=torch.device("cpu"),
+            weight_plan=weight_plan,
+            quant_mode="nvfp4",
+            decode_config=unplanned,
+        )
+        assert tp_plan.execution.tile_m == expected_tile_m
+        assert tp_plan.max_rows == _impl.align_up(20480, expected_tile_m)
+
+        sep = _impl._nvfp4_uses_separate_w13_halves(
+            "nvfp4", "silu", 320, csf_inline_scales=csf_inline
+        )
+        ws_plan = _impl._plan_core_workspace(
+            implementation="dynamic",
+            quant_mode="nvfp4",
+            state_E=512,
+            weight_E=512,
+            routed_rows=20480,
+            max_rows=tp_plan.max_rows,
+            k=2560,
+            n=320,
+            num_topk=10,
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+            separate_w13_halves=sep,
+        )
+        assert ws_plan.dynamic_tile_m == expected_tile_m
+        assert ws_plan.dynamic_physical_tiles == tp_plan.dynamic_physical_tiles
+        assert ws_plan.dynamic_task_capacity == tp_plan.dynamic_task_capacity
+
+
 @pytest.mark.parametrize(
     "tokens,topk,tile_m,planner",
     [

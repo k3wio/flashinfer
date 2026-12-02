@@ -1925,6 +1925,23 @@ def _dynamic_tile_m(quant_mode: str = "nvfp4") -> int:
     return ovr[0] if ovr is not None else _LEVEL_TILE_M
 
 
+def _nvfp4_uses_separate_w13_halves(
+    quant_mode: str,
+    activation: str,
+    n: int,
+    *,
+    csf_inline_scales: bool = False,
+) -> bool:
+    """Whether dynamic NVFP4 uses independently aligned w13 gate/up halves."""
+    quant_mode = _normalize_quant_mode(quant_mode)
+    return bool(
+        quant_mode == "nvfp4"
+        and _get_activation_kernel_spec(activation, quant_mode=quant_mode).is_gated
+        and int(n) % 128 != 0
+        and (not csf_inline_scales or int(n) % 32 == 16)
+    )
+
+
 def _select_dynamic_tile_mn(
     routed_rows: int,
     n: int,
@@ -3198,13 +3215,11 @@ def _heuristic_moe_decode_config(
                 query.intermediate_size,
                 query.quant_mode,
             )
-            separate_w13_halves = bool(
-                query.quant_mode == "nvfp4"
-                and _get_activation_kernel_spec(
-                    query.activation, quant_mode=query.quant_mode
-                ).is_gated
-                and dynamic_n % 128 != 0
-                and (not query.csf_inline_scales or dynamic_n % 32 == 16)
+            separate_w13_halves = _nvfp4_uses_separate_w13_halves(
+                query.quant_mode,
+                query.activation,
+                dynamic_n,
+                csf_inline_scales=query.csf_inline_scales,
             )
             dynamic_tile_m = _select_dynamic_tile_mn(
                 query.routed_rows,
@@ -3755,6 +3770,7 @@ def _plan_core_workspace(
     dynamic_tile_m: int | None = None,
     dynamic_tile_n: int | None = None,
     dynamic_route_mode: str | None = None,
+    separate_w13_halves: bool | None = None,
     nvfp4_materialize_intermediate: bool = False,
     source_format: str = "modelopt_nvfp4",
     w13_layout: str = "w13",
@@ -4545,6 +4561,7 @@ def _plan_core_workspace(
         num_experts=state_E,
         activation=activation_spec.activation,
         planned_tile_m=dynamic_tile_m,
+        separate_w13_halves=separate_w13_halves,
     )
     if dynamic_tile_n is not None and int(dynamic_tile_n) != selected_tile_n:
         raise ValueError(
@@ -5033,6 +5050,7 @@ def _alloc_workspace(
     dynamic_tile_m: int | None = None,
     dynamic_tile_n: int | None = None,
     dynamic_route_mode: str | None = None,
+    separate_w13_halves: bool | None = None,
     nvfp4_materialize_intermediate: bool = False,
     pool: TPMoEWorkspacePool | None = None,
     storage_key: tuple | None = None,
@@ -5060,6 +5078,7 @@ def _alloc_workspace(
         dynamic_tile_m=dynamic_tile_m,
         dynamic_tile_n=dynamic_tile_n,
         dynamic_route_mode=dynamic_route_mode,
+        separate_w13_halves=separate_w13_halves,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
     )
     if pool is not None:
@@ -8081,6 +8100,7 @@ def _resolve_workspace_layout(
     quant_mode: str = "nvfp4",
     source_format: str = "modelopt_nvfp4",
     weight_layout: str | None = None,
+    separate_w13_halves: bool | None = None,
     decode_config: MoeDecodeConfig,
 ) -> tuple[str, int, int]:
     routed_rows = num_tokens * num_topk
@@ -8106,6 +8126,7 @@ def _resolve_workspace_layout(
         num_experts=weight_E,
         activation=activation,
         planned_tile_m=decode_config.dynamic_tile_m,
+        separate_w13_halves=separate_w13_halves,
     )
     return implementation, weight_E, align_up(routed_rows, tile_m)
 
@@ -8169,6 +8190,13 @@ def plan_tp_moe_execution(
         ).activation
     w13_layout = _normalize_w13_layout_for_activation(activation, w13_layout)
     routed_rows = num_tokens * num_topk
+    dynamic_kernel_n = _dynamic_kernel_intermediate_size(n, quant_mode)
+    separate_w13_halves = _nvfp4_uses_separate_w13_halves(
+        quant_mode,
+        activation,
+        dynamic_kernel_n,
+        csf_inline_scales=weight_plan.csf_inline_scales,
+    )
     implementation, state_E, max_rows = _resolve_workspace_layout(
         num_tokens=num_tokens,
         weight_E=weight_E,
@@ -8179,6 +8207,7 @@ def plan_tp_moe_execution(
         quant_mode=quant_mode,
         source_format=source_format,
         weight_layout=weight_plan.w4a8_weight_layout,
+        separate_w13_halves=separate_w13_halves,
         decode_config=decode_config,
     )
     if deterministic_output is None:
@@ -8192,7 +8221,6 @@ def plan_tp_moe_execution(
     dynamic_tile_n = None
     max_tokens_per_launch = num_tokens
     if implementation == "dynamic":
-        dynamic_kernel_n = _dynamic_kernel_intermediate_size(n, quant_mode)
         # Tile planner (same routed_rows/n as _plan_core_workspace and the kernel
         # build) -> the task/row geometry sized here matches what the kernel
         # indexes. Must NOT use the bare _dynamic_tile_m (would size for 128 while
@@ -8204,6 +8232,7 @@ def plan_tp_moe_execution(
             num_experts=state_E,
             activation=activation,
             planned_tile_m=decode_config.dynamic_tile_m,
+            separate_w13_halves=separate_w13_halves,
         )
         dynamic_physical_tiles, gate_tile_cnt, dynamic_task_capacity = (
             _dynamic_task_geometry(
@@ -12914,6 +12943,9 @@ def _launch_dynamic_flat(
     mac_backend = "dynamic_w4a8_decode" if decode_regime else "dynamic"
     effective_mac = _get_impl_mac(mac_backend, routed_rows=routed_rows)
     multicta_enabled = _dynamic_multicta_enabled()
+    separate_w13_halves = (
+        sfb_w13_mx.dtype == torch.float8_e4m3fn if quant_mode == "nvfp4" else None
+    )
     selected_tile_m = _select_dynamic_tile_mn(
         m * num_topk,
         n,
@@ -12921,6 +12953,7 @@ def _launch_dynamic_flat(
         num_experts=E,
         activation=activation,
         planned_tile_m=planned_tile_m,
+        separate_w13_halves=separate_w13_halves,
     )[0]
     materialize_intermediate = not raw_routes and (
         _w4a8_dynamic_materialized_enabled(
@@ -13066,9 +13099,7 @@ def _launch_dynamic_flat(
         w4a8_n64_repacked=w4a8_n64_repacked,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         csf_inline_scales=csf_inline_scales,
-        separate_w13_halves=(
-            sfb_w13_mx.dtype == torch.float8_e4m3fn if quant_mode == "nvfp4" else None
-        ),
+        separate_w13_halves=separate_w13_halves,
         mma_warps=mma_warps,
         materialized_fc1_cta_budget=materialized_fc1_cta_budget,
         direct_routing=direct_routing,
@@ -13277,15 +13308,7 @@ def _launch_dynamic_flat(
         m,
         max_rows,
         scatter_rows,
-        physical_tiles_capacity
-        * _select_dynamic_tile_mn(
-            m * num_topk,
-            n,
-            quant_mode,
-            num_experts=E,
-            activation=activation,
-            planned_tile_m=planned_tile_m,
-        )[0],
+        physical_tiles_capacity * selected_tile_m,
         task_capacity,
         physical_tiles_capacity,
         mac,

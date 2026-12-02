@@ -1139,13 +1139,11 @@ def _program_carriers(
                 nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
                 csf_inline_scales=dynamic["csf_inline_scales"],
                 separate_w13_halves=(
-                    _impl._get_activation_kernel_spec(
-                        plan.activation, quant_mode=plan.quant_mode
-                    ).is_gated
-                    and dynamic["n"] % 128 != 0
-                    and (
-                        not caps.weight_plan.csf_inline_scales
-                        or dynamic["n"] % 32 == 16
+                    _impl._nvfp4_uses_separate_w13_halves(
+                        plan.quant_mode,
+                        plan.activation,
+                        dynamic["n"],
+                        csf_inline_scales=caps.weight_plan.csf_inline_scales,
                     )
                     if plan.quant_mode == "nvfp4"
                     else None
@@ -1929,6 +1927,16 @@ def _dynamic_route_plan_payloads(plan, caps):
     if not dynamic["external_route_plan"]:
         return ()
     planned = dynamic["planned_tile_m"]
+    separate_w13_halves = (
+        _impl._nvfp4_uses_separate_w13_halves(
+            plan.quant_mode,
+            plan.activation,
+            dynamic["n"],
+            csf_inline_scales=caps.weight_plan.csf_inline_scales,
+        )
+        if plan.quant_mode == "nvfp4"
+        else None
+    )
     tiles = (
         (
             int(
@@ -1939,6 +1947,7 @@ def _dynamic_route_plan_payloads(plan, caps):
                     num_experts=plan.weight_E,
                     activation=plan.activation,
                     planned_tile_m=planned,
+                    separate_w13_halves=separate_w13_halves,
                 )[0]
             ),
         )
