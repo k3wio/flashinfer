@@ -12,15 +12,28 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Uint32, const_expr
+from cutlass import Float32, Int32, Uint8, Uint32, const_expr
 from cutlass.cutlass_dsl import Int64
 
-from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4
+from b12x._lib.intrinsics.conversion import (
+    cvt_e2m1x8_f32,
+    cvt_e4m3x4_to_f32x4,
+    cvt_f32_to_e4m3,
+    cvt_f32x4_to_e4m3x4,
+)
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_v4_u32,
+    st_global_u8,
+    st_global_v2_u32,
     st_global_v4_u32,
     u32_as_f32,
+)
+from b12x._lib.intrinsics.packed import (
+    bfloat2_habs2,
+    bfloat2_hmax2,
+    bfloat2_hmax_to_f32,
+    bfloat2_to_float2_scaled,
 )
 
 KV_WRITE_THREADS = 128
@@ -36,17 +49,23 @@ class PagedKVWriteKernel:
         head_dim_k: int,
         head_dim_v: int,
         page_size: int,
-        kv_fp8: bool,
+        kv_fp8: bool = False,
+        kv_nvfp4: bool = False,
     ):
         self.page_size = int(page_size)
         self.kv_fp8 = bool(kv_fp8)
-        # Source (BF16) elements per 16-byte destination store.
-        self.vec = 16 if self.kv_fp8 else 8
-        self.cache_elem_bytes = 1 if self.kv_fp8 else 2
-        if head_dim_k % self.vec or head_dim_v % self.vec:
+        self.kv_nvfp4 = bool(kv_nvfp4)
+        if self.kv_fp8 and self.kv_nvfp4:
+            raise ValueError("paged KV write cannot enable both FP8 and NVFP4")
+        self.head_dim_k = int(head_dim_k)
+        self.head_dim_v = int(head_dim_v)
+        # Source (BF16) elements per destination vector/block.
+        self.vec = 16 if (self.kv_fp8 or self.kv_nvfp4) else 8
+        self.cache_elem_bytes = 1 if (self.kv_fp8 or self.kv_nvfp4) else 2
+        if self.head_dim_k % self.vec or self.head_dim_v % self.vec:
             raise ValueError("head dims must be multiples of the 16-byte vector")
-        self.k_vecs = head_dim_k // self.vec
-        self.v_vecs = head_dim_v // self.vec
+        self.k_vecs = self.head_dim_k // self.vec
+        self.v_vecs = self.head_dim_v // self.vec
         self.vecs_per_head = self.k_vecs + self.v_vecs
         self.total_vecs = int(num_kv_heads) * self.vecs_per_head
         self.iters = -(-self.total_vecs // KV_WRITE_THREADS)
@@ -140,20 +159,73 @@ class PagedKVWriteKernel:
             for i in cutlass.range_constexpr(self.iters):
                 if Int32(tidx) + Int32(i * KV_WRITE_THREADS) < Int32(self.total_vecs):
                     head64 = Int64(heads[i])
-                    dst = cutlass.select_(
-                        is_key[i],
-                        k_row + (head64 * Int64(k_cache.stride[2]) + cols[i]) * eb,
-                        v_row + (head64 * Int64(v_cache.stride[2]) + cols[i]) * eb,
-                    )
-                    self._store(dst, rows[i], cutlass.select_(is_key[i], k_s, v_s))
+                    if const_expr(self.kv_nvfp4):
+                        head_base = cutlass.select_(
+                            is_key[i],
+                            k_row + head64 * Int64(k_cache.stride[2]),
+                            v_row + head64 * Int64(v_cache.stride[2]),
+                        )
+                        scale_base = cutlass.select_(
+                            is_key[i],
+                            Int64(self.head_dim_k // 2),
+                            Int64(self.head_dim_v // 2),
+                        )
+                        self._store_nvfp4(
+                            head_base + (cols[i] >> Int64(1)),
+                            head_base + scale_base + (cols[i] >> Int64(4)),
+                            rows[i],
+                        )
+                    else:
+                        dst = cutlass.select_(
+                            is_key[i],
+                            k_row + (head64 * Int64(k_cache.stride[2]) + cols[i]) * eb,
+                            v_row + (head64 * Int64(v_cache.stride[2]) + cols[i]) * eb,
+                        )
+                        self._store(dst, rows[i], cutlass.select_(is_key[i], k_s, v_s))
 
     def _load(self, src: Int64):
-        """This thread's source vector: 8 BF16 values, or 16 for an FP8 store."""
+        """This thread's source vector: 8 BF16 values, or 16 for FP8/NVFP4."""
         a0, a1, a2, a3 = ld_global_v4_u32(src)
-        if const_expr(self.kv_fp8):
+        if const_expr(self.kv_fp8 or self.kv_nvfp4):
             b0, b1, b2, b3 = ld_global_v4_u32(src + Int64(16))
             return a0, a1, a2, a3, b0, b1, b2, b3
         return a0, a1, a2, a3
+
+    def _store_nvfp4(self, dst_data: Int64, dst_scale: Int64, row):
+        a0, a1, a2, a3, b0, b1, b2, b3 = row
+        m0 = bfloat2_hmax2(bfloat2_habs2(a0), bfloat2_habs2(a1))
+        m1 = bfloat2_hmax2(bfloat2_habs2(a2), bfloat2_habs2(a3))
+        m2 = bfloat2_hmax2(bfloat2_habs2(b0), bfloat2_habs2(b1))
+        m3 = bfloat2_hmax2(bfloat2_habs2(b2), bfloat2_habs2(b3))
+        amax = bfloat2_hmax_to_f32(
+            bfloat2_hmax2(bfloat2_hmax2(m0, m1), bfloat2_hmax2(m2, m3))
+        )
+        raw_scale = Float32(
+            cutlass.select_(
+                amax > Float32(0.0),
+                cutlass.max(amax * Float32(1.0 / 6.0), Float32(1.0 / 512.0)),
+                Float32(0.0),
+            )
+        )
+        scale_u32 = cvt_f32_to_e4m3(raw_scale) & Uint32(0xFF)
+        scale_f32, _, _, _ = cvt_e4m3x4_to_f32x4(scale_u32)
+        inv_scale = Float32(
+            cutlass.select_(
+                scale_f32 > Float32(0.0), Float32(1.0) / scale_f32, Float32(0.0)
+            )
+        )
+        x0, x1 = bfloat2_to_float2_scaled(a0, inv_scale)
+        x2, x3 = bfloat2_to_float2_scaled(a1, inv_scale)
+        x4, x5 = bfloat2_to_float2_scaled(a2, inv_scale)
+        x6, x7 = bfloat2_to_float2_scaled(a3, inv_scale)
+        x8, x9 = bfloat2_to_float2_scaled(b0, inv_scale)
+        x10, x11 = bfloat2_to_float2_scaled(b1, inv_scale)
+        x12, x13 = bfloat2_to_float2_scaled(b2, inv_scale)
+        x14, x15 = bfloat2_to_float2_scaled(b3, inv_scale)
+        w0 = cvt_e2m1x8_f32(x0, x1, x2, x3, x4, x5, x6, x7)
+        w1 = cvt_e2m1x8_f32(x8, x9, x10, x11, x12, x13, x14, x15)
+        st_global_v2_u32(dst_data, w0, w1)
+        st_global_u8(dst_scale, Uint8(scale_u32))
 
     def _store(self, dst: Int64, row, scale: Float32):
         if const_expr(self.kv_fp8):

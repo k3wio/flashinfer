@@ -90,6 +90,9 @@ def is_candidate(
         return False
     rows, q_heads, head_dim = map(int, query.shape)
     head_layout = (q_heads, int(key_cache.shape[2]))
+    expected_cache_dim = (
+        head_dim // 2 + head_dim // 16 if key_cache.dtype == torch.uint8 else head_dim
+    )
     if not (
         rows > 0
         and is_qwen_geometry(
@@ -101,7 +104,7 @@ def is_candidate(
             splits=splits,
         )
         and int(key_cache.shape[0]) > 0
-        and int(key_cache.shape[3]) == head_dim
+        and int(key_cache.shape[3]) == expected_cache_dim
         and int(selected_positions.shape[0]) >= rows
     ):
         return False
@@ -109,7 +112,7 @@ def is_candidate(
         return False
     if (
         query.dtype != torch.bfloat16
-        or key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+        or key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.uint8)
         or value_cache.dtype != key_cache.dtype
         or block_table.dtype != torch.int32
         or request_ids.dtype not in (torch.int32, torch.int64)

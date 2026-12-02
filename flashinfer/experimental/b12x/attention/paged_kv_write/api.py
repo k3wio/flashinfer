@@ -20,7 +20,7 @@ class Caps:
     head_dim_k: int
     head_dim_v: int
     page_size: int
-    kv_dtype: torch.dtype = torch.bfloat16
+    kv_dtype: torch.dtype | str = torch.bfloat16
     caller_owned_placeholders: bool = False
 
 
