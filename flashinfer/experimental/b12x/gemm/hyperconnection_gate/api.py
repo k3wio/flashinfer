@@ -86,17 +86,27 @@ def run_mxfp8(
     return out, a_values, a_scales
 
 
-def reference(source, weight, normalized, *, streams):
-    from ...norm.hyperconnection.reference import gate_mean
+def reference(source, weight, normalized, *, streams, fuse_scaled_silu: bool = False):
+    from ...norm.hyperconnection.reference import gate_mean, scaled_silu
 
+    if fuse_scaled_silu:
+        source = scaled_silu(source, streams=streams)
     return gate_mean(
         normalized, torch.nn.functional.linear(source, weight), streams=streams
     )
 
 
-def reference_mxfp8(source, weight, normalized, *, streams):
+def reference_mxfp8(
+    source, weight, normalized, *, streams, fuse_scaled_silu: bool = False
+):
     """PyTorch oracle returning BF16 ``out`` and bit-exact MXFP8 ``(a_values, a_scales)``."""
-    out = reference(source, weight, normalized, streams=streams)
+    out = reference(
+        source,
+        weight,
+        normalized,
+        streams=streams,
+        fuse_scaled_silu=fuse_scaled_silu,
+    )
     rows, hidden = out.shape
     if hidden % 32 != 0:
         raise ValueError("reference_mxfp8 requires hidden % 32 == 0")

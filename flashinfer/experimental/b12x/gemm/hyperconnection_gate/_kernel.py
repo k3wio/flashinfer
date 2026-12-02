@@ -5,18 +5,40 @@ import triton.language as tl
 
 
 @triton.jit(do_not_specialize=["rows"])
+def scaled_silu_2d(
+    source,
+    out,
+    rows,
+    x_stride,
+    R: tl.constexpr,
+    S: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    r = idx // R
+    c = idx % R
+    mask = r < rows
+    values = tl.load(source + r * x_stride + c, mask=mask, other=0.0).to(tl.float32)
+    scaled = (values / S).to(tl.bfloat16)
+    activated = scaled.to(tl.float32) * tl.sigmoid(scaled.to(tl.float32))
+    tl.store(out + idx, activated, mask=mask)
+
+
+@triton.jit(do_not_specialize=["rows"])
 def projection_gate(
     source,
     weight,
     normalized,
     out,
     rows,
+    x_stride,
     H: tl.constexpr,
     S: tl.constexpr,
     R: tl.constexpr,
     BM: tl.constexpr,
     BH: tl.constexpr,
     BK: tl.constexpr,
+    FUSE_SCALED_SILU: tl.constexpr = False,
 ):
     m = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
     lanes = tl.arange(0, S * BH)
@@ -27,10 +49,13 @@ def projection_gate(
     for step in range(tl.cdiv(R, BK)):
         k = step * BK + kk
         x = tl.load(
-            source + m[:, None] * R + k[None, :],
+            source + m[:, None] * x_stride + k[None, :],
             (m[:, None] < rows) & (k[None, :] < R),
             0,
         )
+        if FUSE_SCALED_SILU:
+            scaled = (x.to(tl.float32) / S).to(tl.bfloat16).to(tl.float32)
+            x = (scaled * tl.sigmoid(scaled)).to(tl.bfloat16)
         w = tl.load(
             weight + n[None, :] * R + k[:, None], (h[None, :] < H) & (k[:, None] < R), 0
         )
@@ -68,12 +93,14 @@ def projection_gate_mxfp8(
     a_values,
     a_scales,
     rows,
+    x_stride,
     H: tl.constexpr,
     S: tl.constexpr,
     R: tl.constexpr,
     BM: tl.constexpr,
     BH: tl.constexpr,
     BK: tl.constexpr,
+    FUSE_SCALED_SILU: tl.constexpr = False,
 ):
     m = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
     lanes = tl.arange(0, S * BH)
@@ -84,10 +111,13 @@ def projection_gate_mxfp8(
     for step in range(tl.cdiv(R, BK)):
         k = step * BK + kk
         x = tl.load(
-            source + m[:, None] * R + k[None, :],
+            source + m[:, None] * x_stride + k[None, :],
             (m[:, None] < rows) & (k[None, :] < R),
             0,
         )
+        if FUSE_SCALED_SILU:
+            scaled = (x.to(tl.float32) / S).to(tl.bfloat16).to(tl.float32)
+            x = (scaled * tl.sigmoid(scaled)).to(tl.bfloat16)
         w = tl.load(
             weight + n[None, :] * R + k[:, None], (h[None, :] < H) & (k[:, None] < R), 0
         )
