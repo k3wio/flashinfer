@@ -757,7 +757,7 @@ def validate_moe_decode_config(
                 )
                 and not query.deterministic_output
                 and query.activation == "silu"
-                and 0 < query.routed_rows <= 256
+                and 0 < query.routed_rows <= 4096
             ):
                 raise ValueError(
                     "the Triton route planner requires small nondeterministic NVFP4 or compact W4A8 SiLU workloads"
