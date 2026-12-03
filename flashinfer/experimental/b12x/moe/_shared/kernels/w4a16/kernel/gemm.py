@@ -66,6 +66,7 @@ from b12x._lib.intrinsics.trellis import packed_dequant_trellis_to_half2x4
 from b12x._lib.intrinsics.trellis import q8_0_pair_to_bf16x2
 from b12x._lib.intrinsics.atomics import red_add_global_bf16x2
 from b12x._lib.intrinsics.atomics import red_add_global_release_i32
+from b12x._lib.intrinsics.atomics import red_add_global_v4_bf16x2
 from b12x._lib.intrinsics.atomics import red_add_global_v4_f32
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
 from b12x._lib.intrinsics.atomics import st_global_i32
@@ -5312,10 +5313,7 @@ class W4A16GemmKernel:
                             col_word
                         )
                         out_addr = get_ptr_as_int64(c_bf16_flat, out_idx * Int64(8))
-                        red_add_global_bf16x2(out_addr, q0)
-                        red_add_global_bf16x2(out_addr + Int64(4), q1)
-                        red_add_global_bf16x2(out_addr + Int64(8), q2)
-                        red_add_global_bf16x2(out_addr + Int64(12), q3)
+                        red_add_global_v4_bf16x2(out_addr, q0, q1, q2, q3)
                 else:
                     st_global_v4_u32(
                         get_ptr_as_int64(c_bf16_flat, true_idx * Int64(8)),
@@ -5394,10 +5392,7 @@ class W4A16GemmKernel:
                             col_word
                         )
                         out_addr = get_ptr_as_int64(c_bf16_flat, out_idx * Int64(8))
-                        red_add_global_bf16x2(out_addr, q0)
-                        red_add_global_bf16x2(out_addr + Int64(4), q1)
-                        red_add_global_bf16x2(out_addr + Int64(8), q2)
-                        red_add_global_bf16x2(out_addr + Int64(12), q3)
+                        red_add_global_v4_bf16x2(out_addr, q0, q1, q2, q3)
                 else:
                     st_global_v4_u32(
                         get_ptr_as_int64(c_bf16_flat, true_idx * Int64(8)),

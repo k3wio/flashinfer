@@ -327,6 +327,7 @@ def compile_w4a16_fused_moe(
     )
     if (
         bool(tc_decode_fused_sum)
+        and bool(direct_topk_routes)
         and weight_layout not in BLOCK_CODECS
         and int(fc1_cols) % 256 == 0
         and fc1_tile_n == 128
@@ -413,6 +414,7 @@ def compile_w4a16_fused_moe(
     )
     if (
         bool(tc_decode_fused_sum)
+        and bool(direct_topk_routes)
         and int(hidden_size) % 512 == 0
         and fc2_tile_n == 256
         and fc1_cta_threads == 256
@@ -766,7 +768,7 @@ def compile_w4a16_fused_moe(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.fused_moe",
-            9,
+            10,
             compile_key,
         ),
         dsl_compile_options=OptLevel(2),

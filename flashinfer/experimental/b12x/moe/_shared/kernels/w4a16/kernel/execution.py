@@ -1036,18 +1036,39 @@ def run_w4a16_moe(
             sms=sms,
         )
     )
-    use_tc_decode = bool(
-        (not collect_activation_amax)
-        and route_mode != "packed"
+    packed_fused_sum_eligible = bool(
+        weight_layout == "packed"
+        and m <= 16
         and (fused_launch is None or preplanned_tc_decode)
-        and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"}
-        and (is_gated or (weight_layout in BLOCK_CODECS and activation == "relu2"))
+        and not preplanned_prefill_fused_sum
+        and is_gated
         and element_dtype == "bf16"
-        and topk_ids.dtype in (torch.int32, torch.int64)
-        and topk_ids.is_cuda
-        and prefer_tc_decode
+        and not collect_activation_amax
+        and not apply_router_weight_on_input
     )
-    if use_tc_decode and topk_ids.dtype != torch.int32:
+    use_tc_decode = bool(
+        (
+            (not collect_activation_amax)
+            and route_mode != "packed"
+            and (fused_launch is None or preplanned_tc_decode)
+            and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"}
+            and (is_gated or (weight_layout in BLOCK_CODECS and activation == "relu2"))
+            and element_dtype == "bf16"
+            and topk_ids.dtype in (torch.int32, torch.int64)
+            and topk_ids.is_cuda
+            and prefer_tc_decode
+        )
+        or (
+            packed_fused_sum_eligible
+            and fused_launch is not None
+            and preplanned_tc_decode
+        )
+    )
+    if (
+        use_tc_decode
+        and topk_ids.dtype != torch.int32
+        and (route_mode != "packed" and (fused_launch is None or bool(getattr(fused_launch, "direct_topk_routes", False))))
+    ):
         # The inline direct-topk route path needs int32 route indices; validate
         # full-width int64 IDs before narrowing so out-of-range values cannot
         # wrap into valid expert IDs.
@@ -1067,7 +1088,10 @@ def run_w4a16_moe(
     direct_topk_eligible = (
         (not collect_activation_amax)
         and route_mode != "packed"
-        and (m <= direct_m_cap or use_tc_decode)
+        and (
+            m <= direct_m_cap
+            or (use_tc_decode and (weight_layout in BLOCK_CODECS or prefer_tc_decode))
+        )
         and direct_layout_ok
     )
     use_direct_topk_routes = bool(
@@ -1092,8 +1116,19 @@ def run_w4a16_moe(
             "CUDA int32 route/map contract"
         )
 
-    # TC-decode requires the inline direct-topk route path (no route-pack).
-    use_tc_decode = bool(use_tc_decode and use_direct_topk_routes)
+    # TC-decode requires the inline direct-topk route path, except for
+    # preplanned packed-weight BF16 fused scatter-add (m <= 16).
+    use_tc_decode = bool(
+        use_tc_decode
+        and (
+            use_direct_topk_routes
+            or (
+                packed_fused_sum_eligible
+                and fused_launch is not None
+                and preplanned_tc_decode
+            )
+        )
+    )
 
     if route_mode == "direct" and not use_direct_topk_routes:
         raise RuntimeError(
@@ -1269,6 +1304,7 @@ def run_w4a16_moe(
                 expert_map is not None
                 and not full_rotation
                 and not use_direct_topk_routes
+                and not use_tc_decode
             ),
             moe_block_size=block_size_m,
             max_m_blocks=int(required_m_blocks),
@@ -1320,6 +1356,7 @@ def run_w4a16_moe(
                 expert_map is not None
                 and not full_rotation
                 and not use_direct_topk_routes
+                and not use_tc_decode
             ),
             element_dtype,
             bool(fast_math),

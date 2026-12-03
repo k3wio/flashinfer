@@ -151,8 +151,14 @@ class W4A16FusedMoeKernel:
             raise ValueError(
                 "activation amax collection is incompatible with fused route reduction"
             )
-        if self.tc_decode_fused_sum and not bool(direct_topk_routes):
-            raise ValueError("tc_decode_fused_sum requires direct_topk_routes")
+        if (
+            self.tc_decode_fused_sum
+            and not bool(direct_topk_routes)
+            and weight_layout in BLOCK_CODECS
+        ):
+            raise ValueError(
+                "tc_decode_fused_sum with block codecs requires direct_topk_routes"
+            )
         if self.tc_decode_fused_sum and element_dtype != "bf16":
             raise ValueError("tc_decode_fused_sum currently requires bf16 activations")
         if self.prefill_fused_sum_fp32 and element_dtype != "bf16":
@@ -1399,6 +1405,18 @@ class W4A16FusedMoeKernel:
                     while zidx_i64 < ztotal_i64:
                         fc2_bf16_flat[zidx_i64] = zzero
                         zidx_i64 += zstride_i64
+                elif cutlass.const_expr(self.hidden_size % 8 == 0):
+                    ztotal_v4 = active_m * Int32(self.hidden_size // 8)
+                    z0 = Uint32(0)
+                    while zidx < ztotal_v4:
+                        st_global_v4_u32(
+                            get_ptr_as_int64(fc2_bf16_flat, Int64(zidx) * Int64(8)),
+                            z0,
+                            z0,
+                            z0,
+                            z0,
+                        )
+                        zidx += zstride
                 else:
                     ztotal = active_m * Int32(self.hidden_size)
                     while zidx < ztotal:
@@ -1509,7 +1527,11 @@ class W4A16FusedMoeKernel:
                 grid_x,
                 active_m,
             )
-        if cutlass.const_expr(self.zero_fc2_output and not self.prefill_fused_sum_fp32):
+        if cutlass.const_expr(
+            self.zero_fc2_output
+            and not self.prefill_fused_sum_fp32
+            and not self.tc_decode_fused_sum
+        ):
             self._zero_fc2_output(fc2_bf16_flat, tid, cta, grid_x, active_m)
             self._grid_barrier(locks_i32_flat, tid, grid_x)
         fc2_store = fc2_bf16_flat

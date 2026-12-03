@@ -400,6 +400,7 @@ class A4PackedPrefillGemm:
         self.swiglu_limit = 0.0 if swiglu_limit is None else float(swiglu_limit)
         self.block_m = int(block_m)
         self.fused_sum = "none" if self.fc1 else str(fused_sum)
+        self.fc1_zero_sum = str(fused_sum) if self.fc1 else "none"
         self.csf_inline_scales = bool(csf_inline_scales)
         self.num_experts = int(num_experts) if self.csf_inline_scales else 0
         self.min_blocks_per_mp = int(min_blocks_per_mp)
@@ -485,6 +486,7 @@ class A4PackedPrefillGemm:
             TILE_K,
             self.warps,
             self.fused_sum,
+            self.fc1_zero_sum,
             self.csf_inline_scales,
             self.num_experts,
             self.min_blocks_per_mp,
@@ -617,6 +619,10 @@ class A4PackedPrefillGemm:
         k_tile: Int32,
         expert: Int32,
         n_tile: Int32,
+        csf_val_off: Int64,
+        csf_base_word: Uint32,
+        csf_sec: Int32,
+        csf_rg_local: Int32,
     ):
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
@@ -637,7 +643,15 @@ class A4PackedPrefillGemm:
                     assumed_align=16,
                 )
                 self.csf_block_reader.stage_compressed(
-                    scales_u8.iterator, expert, group, target, lane, bounds
+                    scales_u8.iterator,
+                    expert,
+                    group,
+                    target,
+                    lane,
+                    bounds=bounds,
+                    value_offset=csf_val_off,
+                    base_word=csf_base_word,
+                    coordinates=(csf_sec, csf_rg_local, k_tile),
                 )
 
     @cute.jit
@@ -681,6 +695,10 @@ class A4PackedPrefillGemm:
         scales_u8,
         expert: Int32,
         n_tile: Int32,
+        csf_val_off: Int64,
+        csf_base_word: Uint32,
+        csf_sec: Int32,
+        csf_rg_local: Int32,
     ):
         """Stage one K64 slice of live activations, packed weights, and scales."""
         for src, dst, live in a_desc:
@@ -701,7 +719,19 @@ class A4PackedPrefillGemm:
                 chunk,
             )
         if cutlass.const_expr(self.csf_inline_scales):
-            self._csf_stage(scales_u8, smem_base, stage_base, tid, k_tile, expert, n_tile)
+            self._csf_stage(
+                scales_u8,
+                smem_base,
+                stage_base,
+                tid,
+                k_tile,
+                expert,
+                n_tile,
+                csf_val_off,
+                csf_base_word,
+                csf_sec,
+                csf_rg_local,
+            )
         else:
             if tid < Int32((TILE_K // 16) * 4 * 4):
                 self._copy_chunk(
@@ -821,6 +851,10 @@ class A4PackedPrefillGemm:
             b_desc.append((src, dst, b_chunk))
         s_src = Int64(0)
         s_dst = Int32(0)
+        csf_val_off = Int64(0)
+        csf_base_word = Uint32(0)
+        csf_sec = Int32(0)
+        csf_rg_local = Int32(0)
         if cutlass.const_expr(not self.csf_inline_scales):
             s_k16 = (tid >> Int32(4)) & Int32(3)
             s_chunk = (tid >> Int32(2)) & Int32(3)
@@ -838,6 +872,29 @@ class A4PackedPrefillGemm:
             )
         else:
             self._csf_prefetch_bounds(scales_u8, smem_base, tid, expert, n_tile)
+            csf_val_off = self.csf_block_reader.plane.group_value_offset(
+                scales_u8.iterator, coherent=self.csf_block_reader.coherent
+            )
+            warp_csf = tid >> Int32(5)
+            if warp_csf < Int32(self.csf_row_groups):
+                rg_csf = self._csf_row_group(n_tile, warp_csf)
+                if rg_csf < Int32(self.csf_total_row_groups):
+                    rg_per_sec = Int32(
+                        self.csf_block_reader.plane.storage.groups
+                        // self.csf_block_reader.plane.storage.column_groups
+                    )
+                    if cutlass.const_expr(self.csf_block_reader.plane.sections > 1):
+                        csf_sec = rg_csf // rg_per_sec
+                        csf_rg_local = rg_csf - csf_sec * rg_per_sec
+                    else:
+                        csf_rg_local = rg_csf
+                    csf_base_word = self.csf_block_reader.prefetch_row_bases(
+                        scales_u8.iterator,
+                        expert * Int32(self.csf_block_reader.plane.sections)
+                        + csf_sec,
+                        csf_rg_local,
+                        lane,
+                    )
             cute.arch.sync_threads()
 
         # Fragment offsets inside a stage. B: lane (q, c) reads the vectors of BF16
@@ -899,6 +956,10 @@ class A4PackedPrefillGemm:
                     scales_u8,
                     expert,
                     n_tile,
+                    csf_val_off,
+                    csf_base_word,
+                    csf_sec,
+                    csf_rg_local,
                 )
             cute.arch.cp_async_commit_group()
         rd_base = smem_base
@@ -925,6 +986,10 @@ class A4PackedPrefillGemm:
                     scales_u8,
                     expert,
                     n_tile,
+                    csf_val_off,
+                    csf_base_word,
+                    csf_sec,
+                    csf_rg_local,
                 )
             cute.arch.cp_async_commit_group()
             if warp_live > Int32(0):
@@ -1143,6 +1208,89 @@ class A4PackedPrefillGemm:
         # Stage BF16 gate (cols 0..127) and up (128..255) after alpha.
         self._stage_epilogue(acc, smem_base, lane, m_warp, slot, alpha)
         route_base = smem_base + Int32(self.route_off)
+        if cutlass.const_expr(self.block_m == 64 and self.threads >= 256):
+            # Parallelize across all 256 threads (8 warps): paired lanes (2k, 2k+1)
+            # quantize g in (0, 2) and (1, 3) matching WORD_ORDER=(0,4,1,5,2,6,3,7)
+            # for disjoint 16B stores, then combine scale bytes via 1-cycle butterfly.
+            row = (tid >> Int32(1)) & Int32(63)
+            half = (tid >> Int32(7)) & Int32(1)
+            g_pair = tid & Int32(1)
+            route = Int32(ld_shared_u32(route_base + (row << Int32(2))))
+            live = (tid < Int32(256)) and (route < live_routes)
+            if cutlass.const_expr(self.fc1_half_slab):
+                live = live and n_tile * Int32(2) + half < Int32(
+                    self.intermediate_size // 64
+                )
+            scale_part = Uint32(0)
+            scale_part2 = Uint32(0)
+            w0 = Uint32(0)
+            w1 = Uint32(0)
+            w2 = Uint32(0)
+            w3 = Uint32(0)
+            w0_2 = Uint32(0)
+            w1_2 = Uint32(0)
+            w2_2 = Uint32(0)
+            w3_2 = Uint32(0)
+            if live:
+                row_base = smem_base + row * Int32(EPI_ROW_BYTES) + (half << Int32(7))
+                for idx_g in cutlass.range_constexpr(2):
+                    g = g_pair + Int32(idx_g * 2)
+                    vals = cute.make_rmem_tensor((16,), Float32)
+                    for v in cutlass.range_constexpr(2):
+                        gw = ld_shared_v4_u32(row_base + Int32(32) * g + Int32(16 * v))
+                        uw = ld_shared_v4_u32(
+                            row_base + Int32(256) + Int32(32) * g + Int32(16 * v)
+                        )
+                        for i in cutlass.range_constexpr(4):
+                            g0, g1 = bfloat2_to_float2_scaled(gw[i], Float32(1.0))
+                            u0, u1 = bfloat2_to_float2_scaled(uw[i], Float32(1.0))
+                            vals[8 * v + 2 * i] = self._activate(g0, u0)
+                            vals[8 * v + 2 * i + 1] = self._activate(g1, u1)
+                    out = _quantize_terms(vals, quant_gs, self.terms, self.fast_quant)
+                    if cutlass.const_expr(idx_g == 0):
+                        w0, w1 = out[0][0], out[0][1]
+                        scale_part = scale_part | (out[0][2] << Uint32(8 * g))
+                        if cutlass.const_expr(self.terms == 2):
+                            w0_2, w1_2 = out[1][0], out[1][1]
+                            scale_part2 = scale_part2 | (out[1][2] << Uint32(8 * g))
+                    else:
+                        w2, w3 = out[0][0], out[0][1]
+                        scale_part = scale_part | (out[0][2] << Uint32(8 * g))
+                        if cutlass.const_expr(self.terms == 2):
+                            w2_2, w3_2 = out[1][0], out[1][1]
+                            scale_part2 = scale_part2 | (out[1][2] << Uint32(8 * g))
+            scale_other = cute.arch.shuffle_sync_bfly(scale_part, offset=1)
+            scale_other2 = Uint32(0)
+            if cutlass.const_expr(self.terms == 2):
+                scale_other2 = cute.arch.shuffle_sync_bfly(scale_part2, offset=1)
+            if live:
+                k64 = n_tile * Int32(2) + half
+                q_off = Int64(route) * Int64(self.intermediate_size // 8) + Int64(
+                    k64 * Int32(8) + g_pair * Int32(4)
+                )
+                st_global_v4_u32(
+                    get_ptr_as_int64(out_q, q_off), w0, w2, w1, w3
+                )
+                if g_pair == Int32(0):
+                    sf_off = Int64(route) * Int64(self.intermediate_size // 64) + Int64(
+                        k64
+                    )
+                    st_global_u32(
+                        get_ptr_as_int64(out_sf, sf_off), scale_part | scale_other
+                    )
+                if cutlass.const_expr(self.terms == 2):
+                    st_global_v4_u32(
+                        get_ptr_as_int64(out_q2, q_off), w0_2, w2_2, w1_2, w3_2
+                    )
+                    if g_pair == Int32(0):
+                        sf_off = Int64(route) * Int64(
+                            self.intermediate_size // 64
+                        ) + Int64(k64)
+                        st_global_u32(
+                            get_ptr_as_int64(out_sf2, sf_off),
+                            scale_part2 | scale_other2,
+                        )
+            return
         half_shift = 7 if self.block_m == 128 else 6
         # Thread -> (row, K64 half of the 128 intermediate columns).
         if tid < Int32(2 * self.block_m):
@@ -1272,6 +1420,28 @@ class A4PackedPrefillGemm:
         route_base = smem_base + Int32(self.route_off)
         weight_base = smem_base + Int32(self.weight_off)
 
+        # Fuse output zeroing into FC1 prologue to eliminate standalone zero_() launch.
+        if cutlass.const_expr(self.fc1_zero_sum == "bf16"):
+            z_total = (live_routes // Int32(self.top_k)) * Int32(self.hidden_size // 8)
+            z_idx = Int32(bidx) * Int32(self.threads) + tid
+            z_stride = Int32(gdimx) * Int32(self.threads)
+            z0 = Uint32(0)
+            while z_idx < z_total:
+                st_global_v4_u32(
+                    get_ptr_as_int64(out_bf16, Int64(z_idx) * Int64(8)), z0, z0, z0, z0
+                )
+                z_idx += z_stride
+        elif cutlass.const_expr(self.fc1_zero_sum == "fp32"):
+            z_total = (live_routes // Int32(self.top_k)) * Int32(self.hidden_size // 4)
+            z_idx = Int32(bidx) * Int32(self.threads) + tid
+            z_stride = Int32(gdimx) * Int32(self.threads)
+            z0 = Uint32(0)
+            while z_idx < z_total:
+                st_global_v4_u32(
+                    get_ptr_as_int64(out_fp32, Int64(z_idx) * Int64(4)), z0, z0, z0, z0
+                )
+                z_idx += z_stride
+
         blocks = packed_route_count[0].to(Int32) // Int32(self.block_m)
         tiles = blocks * Int32(self.n_tiles)
         tile = Int32(bidx)
@@ -1292,6 +1462,11 @@ class A4PackedPrefillGemm:
                         if cutlass.const_expr(self.fc1):
                             src = route // Int32(self.top_k)
                     st_shared_u32(route_base + (tid << Int32(2)), Uint32(src))
+                    if cutlass.const_expr((not self.fc1) and self.fused_sum != "none"):
+                        w = Float32(0.0)
+                        if route < live_routes:
+                            w = topk_weights[route].to(Float32)
+                        st_shared_f32(weight_base + (tid << Int32(2)), w)
                 cute.arch.sync_threads()
                 live_blocks = Int32(0)
                 for probe in cutlass.range_constexpr(self.block_m // 16):
@@ -1333,17 +1508,13 @@ class A4PackedPrefillGemm:
                 )
                 cute.arch.cp_async_wait_group(0)
                 cute.arch.sync_threads()
-                # The epilogue reads route ids, not gather rows.
+                # The epilogue reads route ids, not gather rows (FC2 weights are
+                # already resident in weight_base from the prologue).
                 if tid < Int32(self.block_m):
                     route = packed_route_indices[
                         block * Int32(self.block_m) + tid
                     ].to(Int32)
                     st_shared_u32(route_base + (tid << Int32(2)), Uint32(route))
-                    if cutlass.const_expr(self.fused_sum != "none"):
-                        w = Float32(0.0)
-                        if route < live_routes:
-                            w = topk_weights[route].to(Float32)
-                        st_shared_f32(weight_base + (tid << Int32(2)), w)
                 cute.arch.sync_threads()
                 if cutlass.const_expr(self.fc1):
                     self._store_fc1(
@@ -1520,7 +1691,7 @@ def _compile_a4_kernels(
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        7,
+        8,
         int(terms),
         warps,
         swiglu_limit,
@@ -1588,7 +1759,7 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 7, key
+                    f"moe.w4a16.a4_prefill.{phase}", 8, key
                 ),
             )
         )
@@ -2015,7 +2186,6 @@ def run_w4a16_a4_prefill(
             stream,
         )
     if launches.fused_sum == "bf16":
-        output.zero_()
         fc2_bf16 = output.view(-1)
         fc2_fp32 = a1
     elif launches.fused_sum == "fp32":
@@ -2025,7 +2195,6 @@ def run_w4a16_a4_prefill(
             .narrow(0, 0, tokens * launches.hidden_size * 4)
             .view(torch.float32)
         )
-        accum_f32.zero_()
         fc2_bf16 = output.view(-1)
         fc2_fp32 = accum_f32
     else:

@@ -716,18 +716,34 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             small_m_occupancy=caps.w4a16_small_m_occupancy,
             reserve_sms=caps.reserve_sms,
         )
+        from . import _impl
+
+        packed_route_fused_sum = bool(
+            weight_layout == "packed"
+            and caps.decode_config.w4a16_packed_schedule != "split"
+            and not core.prefill_fused_sum_fp32
+            and tokens <= 16
+            and _impl.is_gated_moe_activation(core.activation)
+            and element_dtype == "bf16"
+            and caps.output_layout != "routes"
+            and not caps.deterministic_output
+            and not caps.collect_activation_amax
+            and not caps.apply_router_weight_on_input
+        )
         packed = compile_w4a16_fused_moe(
             **compiler_args,
             split_projections=caps.decode_config.w4a16_packed_schedule == "split",
             zero_fc2_output=False,
             max_m_blocks=packed_blocks,
+            tc_decode_fused_sum=packed_route_fused_sum,
             prefill_fused_sum_fp32=core.prefill_fused_sum_fp32,
         )
         packed_mapped = compile_w4a16_fused_moe(
             **compiler_args,
             split_projections=caps.decode_config.w4a16_packed_schedule == "split",
-            zero_fc2_output=True,
+            zero_fc2_output=not packed_route_fused_sum,
             max_m_blocks=packed_blocks,
+            tc_decode_fused_sum=packed_route_fused_sum,
             prefill_fused_sum_fp32=core.prefill_fused_sum_fp32,
         )
         direct = direct_mapped = None
