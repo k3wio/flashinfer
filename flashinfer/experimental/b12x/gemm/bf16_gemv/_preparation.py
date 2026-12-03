@@ -10,7 +10,7 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.dsmem import sm120_dsmem_context_key
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
-from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ._tuning import TUNING, GemvConfig, GemvQuery
@@ -142,21 +142,17 @@ def _get_scaled_silu_cols_inplace_kernel():
         import triton
         import triton.language as tl
 
-        @triton.jit(do_not_specialize=["rows", "out_stride"])
+        @triton.jit(do_not_specialize=["out_stride"])
         def _scaled_silu_cols_inplace(
             out_ptr,
-            rows,
             out_stride,
             COLS: tl.constexpr,
             SCALE: tl.constexpr,
             BLOCK: tl.constexpr,
         ):
-            pid = tl.program_id(0).to(tl.int64)
-            offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-            total = tl.cast(rows, tl.int64) * COLS
-            mask = offs < total
-            r = offs // COLS
-            c = offs % COLS
+            r = tl.program_id(0).to(tl.int64)
+            c = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+            mask = c < COLS
             ptr = out_ptr + r * tl.cast(out_stride, tl.int64) + c
             val = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
             scaled = (val * SCALE).to(tl.bfloat16).to(tl.float32)
@@ -177,25 +173,24 @@ def _compile_torch_scaled_silu_epilogue(ordinal: int, query: GemvQuery):
     cols = int(query.epilogue_scaled_silu_cols)
     scale = float(query.epilogue_scaled_silu_scale)
     block = 256
+    col_tiles = triton.cdiv(cols, block)
     with torch.cuda.device(ordinal):
         compiled = kernel.warmup(
             torch.bfloat16,
-            query.max_rows,
             query.out_features,
             COLS=cols,
             SCALE=scale,
             BLOCK=block,
             num_warps=4,
-            grid=(triton.cdiv(query.max_rows * cols, block),),
+            grid=(query.max_rows, col_tiles),
         )
 
     def _run_torch_with_epilogue(x, weight, out, bias):
         _torch_projection(x, weight, out, bias)
         rows = int(x.shape[0])
         if rows:
-            kernel[(triton.cdiv(rows * cols, block),)](
+            kernel[(rows, col_tiles)](
                 out,
-                rows,
                 out.stride(0),
                 COLS=cols,
                 SCALE=scale,
@@ -233,6 +228,8 @@ class _GemvExecutionState:
     tc_split_k: int = 1
     required_workspace: int = 0
     config: object = None
+    flags: torch.Tensor | None = None
+    flags_nbytes: int = 0
 
     def run(self, x, weight, *, out=None, bias=None, workspace=None):
         from ._kernel import _validate
@@ -293,18 +290,30 @@ class _GemvExecutionState:
         if x.shape[0]:
             if self.required_workspace:
                 # Callers wired through ScratchArena pass a disjoint workspace;
-                # callers without a workspace allocate stream-local temporary
-                # storage so concurrent streams never alias split-K buffers.
-                scratch = (
-                    workspace
-                    if workspace is not None
-                    else torch.empty(
-                        self.required_workspace,
+                # when consumer_pdl owns a persistent self-resetting flags buffer,
+                # pass it directly to avoid cuMemsetD32Async breaking Early PDL.
+                # Callers without a workspace allocate stream-local temporary
+                # storage (partials + flags) so concurrent streams never alias.
+                if workspace is not None:
+                    self.launcher(
+                        x,
+                        weight,
+                        out,
+                        bias,
+                        scratch=workspace,
+                        flags=self.flags,
+                    )
+                else:
+                    from ._tensor_core import tc_splitk_workspace_bytes
+
+                    scratch = torch.empty(
+                        tc_splitk_workspace_bytes(
+                            query.max_rows, query.out_features, self.tc_split_k
+                        ),
                         dtype=torch.uint8,
                         device=self.device,
                     )
-                )
-                self.launcher(x, weight, out, bias, scratch=scratch, flags=None)
+                    self.launcher(x, weight, out, bias, scratch=scratch, flags=None)
             else:
                 self.launcher(x, weight, out, bias)
         return out
@@ -331,12 +340,17 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         )
 
     def memory(config, device):
-        from b12x.preparation import current_prepared_state
+        from b12x.preparation import current_plan, current_prepared_state
 
         TUNING.validate_config(query, config, device)
         if config.backend == "tc" and config.split_k > 1:
             from b12x._lib.scratch import scratch_buffer_spec
-            from ._tensor_core import tc_gemv_auto_dsmem, tc_splitk_workspace_bytes
+            from ._tensor_core import (
+                tc_gemv_auto_dsmem,
+                tc_splitk_flags_bytes,
+                tc_splitk_partials_bytes,
+                tc_splitk_workspace_bytes,
+            )
 
             existing = current_prepared_state()
             if (
@@ -345,17 +359,30 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
                 and getattr(existing, "required_workspace", None) is not None
             ):
                 total = int(existing.required_workspace)
-                if total == 0:
-                    return MemoryRequirements()
-                return MemoryRequirements(
-                    scratch=(
+                flags_bytes = int(getattr(existing, "flags_nbytes", 0))
+                scratch = (
+                    (
                         scratch_buffer_spec(
                             "bf16_gemv.tc_splitk",
                             nbytes=total,
                             device=torch.device("cuda", device.ordinal),
                         ),
-                    ),
+                    )
+                    if total > 0
+                    else ()
                 )
+                persistent = (
+                    (
+                        PersistentMemory(
+                            ("bf16_gemv.tc_flags", current_plan()),
+                            flags_bytes,
+                            flags_bytes,
+                        ),
+                    )
+                    if flags_bytes > 0
+                    else ()
+                )
+                return MemoryRequirements(scratch=scratch, persistent=persistent)
             if tc_gemv_auto_dsmem(
                 device.ordinal,
                 query.max_rows,
@@ -364,6 +391,29 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
                 query.in_features,
             ):
                 return MemoryRequirements()
+            if query.consumer_pdl:
+                total = tc_splitk_partials_bytes(
+                    query.max_rows, query.out_features, config.split_k
+                )
+                flags_bytes = tc_splitk_flags_bytes(
+                    query.out_features, config.split_k
+                )
+                return MemoryRequirements(
+                    scratch=(
+                        scratch_buffer_spec(
+                            "bf16_gemv.tc_splitk",
+                            nbytes=total,
+                            device=torch.device("cuda", device.ordinal),
+                        ),
+                    ),
+                    persistent=(
+                        PersistentMemory(
+                            ("bf16_gemv.tc_flags", current_plan()),
+                            flags_bytes,
+                            0,
+                        ),
+                    ),
+                )
             total = tc_splitk_workspace_bytes(
                 query.max_rows, query.out_features, config.split_k
             )
@@ -407,17 +457,32 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         resolved = torch.device("cuda", device.ordinal)
         tc_split_k = 1
         required_workspace = 0
+        flags = None
+        flags_nbytes = 0
         if (
             selection.config.backend == "tc"
             and selection.config.split_k > 1
             and not getattr(programs["gemv"], "use_dsmem", False)
         ):
-            from ._tensor_core import tc_splitk_workspace_bytes
+            from ._tensor_core import (
+                tc_splitk_flags_bytes,
+                tc_splitk_partials_bytes,
+                tc_splitk_workspace_bytes,
+            )
 
             tc_split_k = int(selection.config.split_k)
-            required_workspace = tc_splitk_workspace_bytes(
-                query.max_rows, query.out_features, tc_split_k
-            )
+            if query.consumer_pdl:
+                flags_nbytes = tc_splitk_flags_bytes(query.out_features, tc_split_k)
+                flags = torch.zeros(
+                    (flags_nbytes // 4,), dtype=torch.uint32, device=resolved
+                )
+                required_workspace = tc_splitk_partials_bytes(
+                    query.max_rows, query.out_features, tc_split_k
+                )
+            else:
+                required_workspace = tc_splitk_workspace_bytes(
+                    query.max_rows, query.out_features, tc_split_k
+                )
         return attach_programs(
             _GemvExecutionState(
                 query,
@@ -426,6 +491,8 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
                 tc_split_k=tc_split_k,
                 required_workspace=required_workspace,
                 config=selection.config,
+                flags=flags,
+                flags_nbytes=flags_nbytes,
             ),
             programs,
         )

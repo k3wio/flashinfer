@@ -141,7 +141,6 @@ def _tc_eligible(query):
         and query.source_aligned
         and query.weight_contiguous
         and query.weight_aligned
-        and query.output_contiguous
     )
 
 
@@ -184,6 +183,16 @@ def _device_sm_count(device) -> int | None:
     return sm_count
 
 
+def _device_cc(device) -> tuple[int, int] | None:
+    if device is None:
+        return None
+    cc = getattr(device, "compute_capability", None)
+    if cc is None:
+        identity = getattr(device, "identity", None)
+        cc = getattr(identity, "compute_capability", None)
+    return None if cc is None else tuple(cc)
+
+
 def _weight_bytes(query) -> int:
     elem_bytes = 4 if query.weight_dtype == "float32" else 2
     return query.in_features * query.out_features * elem_bytes
@@ -191,19 +200,35 @@ def _weight_bytes(query) -> int:
 
 def default_config(query, device):
     sm_count = _device_sm_count(device)
+    is_sm120 = _device_cc(device) == (12, 0)
     if (
         sm_count is not None
         and sm_count >= 96
         and _tc_eligible(query)
         and (
             query.max_rows <= 16
-            or (query.max_rows <= 32 and not _torch_eligible(query))
+            or (
+                query.max_rows <= 32
+                and (
+                    not _torch_eligible(query)
+                    or query.epilogue_scaled_silu_cols > 0
+                    or query.consumer_pdl
+                )
+            )
         )
         and query.out_features <= 4096
     ):
         n_blocks = (query.out_features + 15) // 16
         tc_splits = _tc_split_k_candidates(query, device)
         if n_blocks < sm_count // 2 and any(sk > 1 for sk in tc_splits):
+            if is_sm120:
+                dsmem_cands = [
+                    sk
+                    for sk in tc_splits
+                    if sk in (2, 4) and 64 <= n_blocks * sk <= sm_count
+                ]
+                if dsmem_cands:
+                    return GemvConfig(backend="tc", split_k=dsmem_cands[-1])
             dram_floor = (
                 96
                 if (
@@ -386,6 +411,7 @@ def _parameters(query, device):
         )
 
     sm_count = _device_sm_count(device)
+    is_sm120 = _device_cc(device) == (12, 0)
     n_blocks = (query.out_features + 15) // 16
     weight_bytes = _weight_bytes(query)
     min_dram_ctas = (
@@ -450,7 +476,16 @@ def _parameters(query, device):
                     and sm_count is not None
                     and sm_count >= 96
                     and _tc_eligible(query)
-                    and query.max_rows <= 16
+                    and (
+                        query.max_rows <= 16
+                        or (
+                            query.max_rows <= 32
+                            and (
+                                query.epilogue_scaled_silu_cols > 0
+                                or query.consumer_pdl
+                            )
+                        )
+                    )
                     and query.out_features <= 4096
                 )
                 and not (
@@ -459,9 +494,17 @@ def _parameters(query, device):
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
                     and not (
-                        choice["split_k"] in (2, 4)
-                        and n_blocks * choice["split_k"] >= 80
+                        is_sm120
+                        and choice["split_k"] in (2, 4)
+                        and n_blocks * choice["split_k"] >= 64
                     )
+                )
+                and not (
+                    choice["backend"] == "simt"
+                    and sm_count is not None
+                    and sm_count >= 96
+                    and weight_bytes >= (1 << 20)
+                    and choice["rows_per_tile"] < min(query.max_rows, 4)
                 )
             ),
         ),
@@ -499,7 +542,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=26,
+    candidate_contract_version=27,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

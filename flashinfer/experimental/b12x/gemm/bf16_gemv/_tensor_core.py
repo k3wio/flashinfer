@@ -54,6 +54,25 @@ TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 28, 56)
 _LANES = 32
 
 
+@dsl_user_op
+def _ld_global_nc_evict_v8_u32(addr: Int64, *, loc=None, ip=None):
+    """Load 256 bits of immutable weights via non-coherent L2 evict-first load."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L2::evict_first.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
 def tc_chunk_k(k: int) -> int:
     """Return K-elements per warp chunk (64 when K >= 256 and K % 64 == 0, else 32)."""
     return 64 if (int(k) >= 256 and int(k) % 64 == 0) else 32
@@ -326,23 +345,13 @@ class TensorCoreGemvKernel:
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
         # When SM120 consumer PDL is active, static weights have zero dependency on
-        # the producer kernel: hoist step-0 weight loads into registers and prefetch
-        # all remaining weight cache lines into L2 BEFORE griddepcontrol_wait(),
+        # the producer kernel: prefetch weight cache lines into L2 BEFORE
+        # griddepcontrol_wait() (zero extra live registers vs step-0 register hoisting),
         # overlapping DRAM weight fetches with the producer's PCIe RTT / norm tail.
         if cutlass.const_expr(self.use_pdl):
-            chunk0 = split_chunk_base + warp * self.chunks_per_warp
             if cutlass.const_expr(self.chunk_k == 64):
-                off0 = Int64(chunk0 * 128 + quad * 32)
-                pa0 = weight_base + Int64(row_a) * weight_stride * 2 + off0
-                pb0 = weight_base + Int64(row_b) * weight_stride * 2 + off0
-                p_wa0, p_wa1, p_wa2, p_wa3 = ld_global_nc_v4_u32(pa0)
-                p_wa4, p_wa5, p_wa6, p_wa7 = ld_global_nc_v4_u32(pa0 + Int64(16))
-                p_wb0, p_wb1, p_wb2, p_wb3 = ld_global_nc_v4_u32(pb0)
-                p_wb4, p_wb5, p_wb6, p_wb7 = ld_global_nc_v4_u32(pb0 + Int64(16))
-                p_wa = (p_wa0, p_wa1, p_wa2, p_wa3, p_wa4, p_wa5, p_wa6, p_wa7)
-                p_wb = (p_wb0, p_wb1, p_wb2, p_wb3, p_wb4, p_wb5, p_wb6, p_wb7)
                 if quad == Int32(0):
-                    for step in cutlass.range_constexpr(1, self.chunks_per_warp):
+                    for step in cutlass.range_constexpr(self.chunks_per_warp):
                         p_chunk = split_chunk_base + warp * self.chunks_per_warp + step
                         p_off = Int64(p_chunk * 128)
                         prefetch_global_l2(
@@ -352,17 +361,11 @@ class TensorCoreGemvKernel:
                             weight_base + Int64(row_b) * weight_stride * 2 + p_off
                         )
             else:
-                off0 = Int64(chunk0 * 64 + quad * 16)
-                pa0 = weight_base + Int64(row_a) * weight_stride * 2 + off0
-                pb0 = weight_base + Int64(row_b) * weight_stride * 2 + off0
-                p_wa0, p_wa1, p_wa2, p_wa3 = ld_global_nc_v4_u32(pa0)
-                p_wb0, p_wb1, p_wb2, p_wb3 = ld_global_nc_v4_u32(pb0)
-                p_wa = (p_wa0, p_wa1, p_wa2, p_wa3)
-                p_wb = (p_wb0, p_wb1, p_wb2, p_wb3)
-                if (quad & Int32(1)) == Int32(0):
-                    for step in cutlass.range_constexpr(1, self.chunks_per_warp):
+                # Each chunk_k==32 is 64 B; prefetch one 128 B cache line per 2 chunks.
+                if quad == Int32(0):
+                    for step in cutlass.range_constexpr(0, self.chunks_per_warp, 2):
                         p_chunk = split_chunk_base + warp * self.chunks_per_warp + step
-                        p_off = Int64(p_chunk * 64 + quad * 16)
+                        p_off = Int64(p_chunk * 64)
                         prefetch_global_l2(
                             weight_base + Int64(row_a) * weight_stride * 2 + p_off
                         )
@@ -370,22 +373,45 @@ class TensorCoreGemvKernel:
                             weight_base + Int64(row_b) * weight_stride * 2 + p_off
                         )
             cute.arch.griddepcontrol_wait()
+        w_aligned_32 = ((weight_base & Int64(31)) == Int64(0)) & (
+            (weight_stride & Int64(15)) == Int64(0)
+        )
         for step in cutlass.range_constexpr(self.chunks_per_warp):
             chunk = split_chunk_base + warp * self.chunks_per_warp + step
             if cutlass.const_expr(self.chunk_k == 64):
                 offset = Int64(chunk * 128 + quad * 32)
-                if cutlass.const_expr(self.use_pdl and step == 0):
-                    wa = p_wa
-                    wb = p_wb
+                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
+                wa0 = Uint32(0)
+                wa1 = Uint32(0)
+                wa2 = Uint32(0)
+                wa3 = Uint32(0)
+                wa4 = Uint32(0)
+                wa5 = Uint32(0)
+                wa6 = Uint32(0)
+                wa7 = Uint32(0)
+                wb0 = Uint32(0)
+                wb1 = Uint32(0)
+                wb2 = Uint32(0)
+                wb3 = Uint32(0)
+                wb4 = Uint32(0)
+                wb5 = Uint32(0)
+                wb6 = Uint32(0)
+                wb7 = Uint32(0)
+                if w_aligned_32:
+                    wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7 = _ld_global_nc_evict_v8_u32(
+                        pa
+                    )
+                    wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7 = _ld_global_nc_evict_v8_u32(
+                        pb
+                    )
                 else:
-                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
                     wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
                     wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
                     wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
                     wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
-                    wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
-                    wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                     px = x_base + Int64(token) * x_stride * 2 + offset
@@ -413,16 +439,12 @@ class TensorCoreGemvKernel:
                     acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
             else:
                 offset = Int64(chunk * 64 + quad * 16)
-                if cutlass.const_expr(self.use_pdl and step == 0):
-                    wa = p_wa
-                    wb = p_wb
-                else:
-                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                    wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                    wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                    wa = (wa0, wa1, wa2, wa3)
-                    wb = (wb0, wb1, wb2, wb3)
+                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
+                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
+                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
+                wa = (wa0, wa1, wa2, wa3)
+                wb = (wb0, wb1, wb2, wb3)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                     px = x_base + Int64(token) * x_stride * 2 + offset
@@ -714,7 +736,7 @@ def _compile_tc_projection_cached(
             Int64(n),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.tc_multirow", 6, key
+                "gemm.bf16_projection.tc_multirow", 7, key
             ),
         )
 

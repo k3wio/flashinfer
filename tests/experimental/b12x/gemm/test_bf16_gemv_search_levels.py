@@ -128,7 +128,6 @@ def test_audit_restores_small_projection_backends_and_preserves_pins():
                 "source_aligned",
                 "weight_contiguous",
                 "weight_aligned",
-                "output_contiguous",
             )
         ],
     ],
@@ -140,6 +139,13 @@ def test_audit_keeps_backend_support_mandatory(backend, changes, output_dtype):
     with pytest.raises(ValueError, match="ineligible"):
         TUNING.validate_config(q, config, None)
     assert config not in choices(q)
+
+
+def test_tc_accepts_strided_unit_col_output():
+    q = replace(query(), max_rows=8, out_features=320, in_features=10240, output_contiguous=False)
+    cfg = GemvConfig(backend="tc", split_k=4)
+    TUNING.validate_config(q, cfg, None)
+    assert cfg in choices(q)
 
 
 @pytest.mark.parametrize("n", [240, 304, 368, 432, 496])
