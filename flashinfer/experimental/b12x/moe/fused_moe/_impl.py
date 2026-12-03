@@ -4288,13 +4288,14 @@ def _plan_core_workspace(
             and not collect_activation_amax
         ):
             from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
-                A4_PREFILL_ROUTE_BLOCK,
+                a4_prefill_block_m,
                 a4_prefill_scratch_bytes,
                 a4_prefill_supported,
             )
 
+            a4_block_m = a4_prefill_block_m(token_capacity, topk, route_E)
             # Keep small decode variants lean; A4 prefill scratch sizing applies at prefill route capacities.
-            if routed_capacity >= A4_PREFILL_ROUTE_BLOCK and a4_prefill_supported(
+            if routed_capacity >= a4_block_m and a4_prefill_supported(
                 prepared_layout=weight_layout,
                 scale_format=scale_format,
                 activation=activation,
@@ -4311,6 +4312,7 @@ def _plan_core_workspace(
                     intermediate_size=int(n),
                     num_experts=route_E,
                     terms=int(w4a16_a4_prefill_terms),
+                    block_m=a4_block_m,
                 )
                 intermediate_cache2_elements = max(
                     intermediate_cache2_elements,
@@ -15028,6 +15030,10 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             topk_ids = topk_ids.contiguous()
         a4_launches = binding.a4_prefill_launches
         if a4_launches is not None:
+            if a4_launches.csf_inline_scales and inline_scales is None:
+                raise RuntimeError(
+                    "A4 prefill inline CSF scales requested without compressed scale storage"
+                )
             from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
                 run_w4a16_a4_prefill,
             )

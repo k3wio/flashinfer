@@ -466,6 +466,7 @@ class _W4A16PrimaryLaunches:
             or has_route_map
             or activation_amax is not None
             or apply_router_weight_on_input
+            or (launches.csf_inline_scales and scales_expanded)
             or not launches.fits_buffers(tokens, cache13_bytes, cache2_bytes)
         ):
             return None
@@ -515,9 +516,12 @@ class _W4A16PrimaryLaunches:
             and (self.direct_mapped if has_route_map else self.direct) is not None
         )
         if direct:
+            launcher = self.direct_mapped if has_route_map else self.direct
             return (
-                self.direct_mapped if has_route_map else self.direct,
-                (self.mapped_topk_sum if has_route_map else self.topk_sum)[
+                launcher,
+                None
+                if bool(getattr(launcher, "tc_decode_fused_sum", False))
+                else (self.mapped_topk_sum if has_route_map else self.topk_sum)[
                     route_ids_dtype
                 ],
                 None,
@@ -753,12 +757,24 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                     tc_decode_fused_sum=True,
                 )
         elif weight_layout == "packed":
+            from . import _impl
+
+            packed_fused_sum = bool(
+                caps.decode_config.w4a16_route_mode == "direct"
+                and _impl.is_gated_moe_activation(core.activation)
+                and element_dtype == "bf16"
+                and caps.output_layout != "routes"
+                and not caps.deterministic_output
+                and not caps.collect_activation_amax
+                and not caps.apply_router_weight_on_input
+            )
             if tokens <= _MAX_DIRECT_TOPK_ROUTE_M:
                 direct = compile_w4a16_fused_moe(
                     **compiler_args,
                     zero_fc2_output=False,
                     max_m_blocks=tokens * core.num_topk,
                     direct_topk_routes=True,
+                    tc_decode_fused_sum=packed_fused_sum,
                 )
             if tokens <= _W4A16_SMALL_M_DIRECT_MAX_M:
                 direct_mapped = compile_w4a16_fused_moe(
@@ -767,6 +783,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                     max_m_blocks=tokens * core.num_topk,
                     direct_topk_routes=True,
                     use_expert_map=True,
+                    tc_decode_fused_sum=packed_fused_sum,
                 )
         topk_sum = MappingProxyType(
             {
@@ -804,6 +821,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
         )
         a4_prefill = None
         from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+            a4_prefill_block_m,
             a4_prefill_supported,
             compile_w4a16_a4_prefill,
         )
@@ -836,6 +854,18 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 warps=caps.w4a16_a4_prefill_warps,
                 swiglu_limit=core.swiglu_limit,
                 swiglu_clamp_after_silu=core.swiglu_clamp_after_silu,
+                block_m=a4_prefill_block_m(tokens, core.num_topk, core.weight_E),
+                fused_sum=(
+                    "none"
+                    if (caps.deterministic_output or caps.output_layout == "routes")
+                    else "bf16"
+                ),
+                csf_inline_scales=bool(caps.decode_config.csf_inline_scales),
+                max_shared_mem=int(
+                    getattr(
+                        props, "shared_memory_per_block_optin", _DEFAULT_MAX_SHARED_MEM
+                    )
+                ),
             )
             a4_prefill = compile_w4a16_a4_prefill(
                 **a4_args,

@@ -261,7 +261,7 @@ def test_fp4_families_expose_inline_and_expansion_choices(source, mode, n, capac
         ("w4a8_mx", 576, 128, "dynamic", 16, True, False),
         ("w4a8_mx", 576, 512, "dynamic", 16, True, False),
         ("w4a16", 1024, 4, "w4a16", None, False, False),
-        ("w4a16", 1024, 8, "w4a16", None, False, False),
+        ("w4a16", 1024, 8, "w4a16", None, True, False),
         ("w4a16", 1024, 16, "w4a16", None, True, False),
         ("w4a16", 1024, 64, "w4a16", None, True, False),
     ],
@@ -335,3 +335,50 @@ def test_paired_projection_input_quantization_is_a_prepared_choice(
         else:
             with pytest.raises(ValueError, match="fused compact input"):
                 TUNING.configure(query, device=DEVICE, override=fused_override)
+
+
+def test_w4a16_a4_prefill_csf_and_block_m_and_route_pack_thresholds():
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import a4_prefill_block_m
+    from b12x.moe._shared.kernels.w4a16.route_pack import (
+        _SMALL_PREFIX_MAX_PACKED_ROUTES,
+        _SMALL_PREFIX_MAX_ROUTE_BLOCKS,
+        _SORTED_PACK_MAX_ROUTES,
+    )
+
+    assert _SORTED_PACK_MAX_ROUTES >= 1024
+    assert _SMALL_PREFIX_MAX_PACKED_ROUTES >= 8192
+    assert _SMALL_PREFIX_MAX_ROUTE_BLOCKS >= 1024
+
+    # Qwen3.8 TP2 prefill: E=512, topk=10 -> M<=2048 uses block_m=64, M=4096 uses 128.
+    assert a4_prefill_block_m(512, 10, 512) == 64
+    assert a4_prefill_block_m(2048, 10, 512) == 64
+    assert a4_prefill_block_m(4096, 10, 512) == 128
+
+    for tokens in (512, 2048, 4096):
+        q = replace(
+            _nvfp4_query(),
+            quant_mode="w4a16",
+            quant_modes=("w4a16",),
+            source_format="modelopt_nvfp4",
+            num_experts=512,
+            route_num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=tokens,
+            routed_rows=tokens * 10,
+            csf_inline_scales=True,
+            a4_prefill=True,
+            weight_layouts=("mma_packed",),
+            w4a16_weight_layout="packed",
+            w4a16_scale_format="e4m3_k16",
+        )
+        cfg = TUNING.configure(q, device=DEVICE, search=False).default
+        assert cfg.backend == "w4a16"
+        assert cfg.csf_inline_scales is True
+
+    # Non-256-aligned hidden_size or non-e4m3_k16 disables a4_prefill inline CSF.
+    q_bad_k = replace(q, hidden_size=2432)
+    assert TUNING.configure(q_bad_k, device=DEVICE, search=False).default.csf_inline_scales is False
+    q_bad_sf = replace(q, w4a16_scale_format="e8m0_k32", source_format="fp4_e8m0_k32")
+    assert TUNING.configure(q_bad_sf, device=DEVICE, search=False).default.csf_inline_scales is False
