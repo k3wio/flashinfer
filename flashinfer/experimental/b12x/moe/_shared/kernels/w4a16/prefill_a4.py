@@ -1290,60 +1290,66 @@ class A4PackedPrefillGemm:
                             get_ptr_as_int64(out_sf2, sf_off),
                             scale_part2 | scale_other2,
                         )
-            return
-        half_shift = 7 if self.block_m == 128 else 6
-        # Thread -> (row, K64 half of the 128 intermediate columns).
-        if tid < Int32(2 * self.block_m):
-            row = tid & Int32(self.block_m - 1)
-            half = tid >> Int32(half_shift)
-            route = Int32(ld_shared_u32(route_base + (row << Int32(2))))
-            live = route < live_routes
-            if cutlass.const_expr(self.fc1_half_slab):
-                live = live and n_tile * Int32(2) + half < Int32(
-                    self.intermediate_size // 64
-                )
-            if live:
-                row_base = smem_base + row * Int32(EPI_ROW_BYTES) + (half << Int32(7))
-                words = cute.make_rmem_tensor((8,), Uint32)
-                words2 = cute.make_rmem_tensor((8,), Uint32)
-                scale_word = Uint32(0)
-                scale_word2 = Uint32(0)
-                for g in cutlass.range_constexpr(4):
-                    vals = cute.make_rmem_tensor((16,), Float32)
-                    for v in cutlass.range_constexpr(2):
-                        gw = ld_shared_v4_u32(row_base + Int32(32 * g + 16 * v))
-                        uw = ld_shared_v4_u32(row_base + Int32(256 + 32 * g + 16 * v))
-                        for i in cutlass.range_constexpr(4):
-                            g0, g1 = bfloat2_to_float2_scaled(gw[i], Float32(1.0))
-                            u0, u1 = bfloat2_to_float2_scaled(uw[i], Float32(1.0))
-                            vals[8 * v + 2 * i] = self._activate(g0, u0)
-                            vals[8 * v + 2 * i + 1] = self._activate(g1, u1)
-                    out = _quantize_terms(vals, quant_gs, self.terms, self.fast_quant)
-                    words[2 * g] = out[0][0]
-                    words[2 * g + 1] = out[0][1]
-                    scale_word = scale_word | (out[0][2] << Uint32(8 * g))
-                    if cutlass.const_expr(self.terms == 2):
-                        words2[2 * g] = out[1][0]
-                        words2[2 * g + 1] = out[1][1]
-                        scale_word2 = scale_word2 | (out[1][2] << Uint32(8 * g))
-                k64 = n_tile * Int32(2) + half
-                q_off = Int64(route) * Int64(self.intermediate_size // 8) + Int64(
-                    k64 * Int32(8)
-                )
-                sf_off = Int64(route) * Int64(self.intermediate_size // 64) + Int64(k64)
-                _store_slice(
-                    get_ptr_as_int64(out_q, q_off),
-                    get_ptr_as_int64(out_sf, sf_off),
-                    words,
-                    scale_word,
-                )
-                if cutlass.const_expr(self.terms == 2):
-                    _store_slice(
-                        get_ptr_as_int64(out_q2, q_off),
-                        get_ptr_as_int64(out_sf2, sf_off),
-                        words2,
-                        scale_word2,
+        else:
+            half_shift = 7 if self.block_m == 128 else 6
+            # Thread -> (row, K64 half of the 128 intermediate columns).
+            if tid < Int32(2 * self.block_m):
+                row = tid & Int32(self.block_m - 1)
+                half = tid >> Int32(half_shift)
+                route = Int32(ld_shared_u32(route_base + (row << Int32(2))))
+                live = route < live_routes
+                if cutlass.const_expr(self.fc1_half_slab):
+                    live = live and n_tile * Int32(2) + half < Int32(
+                        self.intermediate_size // 64
                     )
+                if live:
+                    row_base = (
+                        smem_base + row * Int32(EPI_ROW_BYTES) + (half << Int32(7))
+                    )
+                    words = cute.make_rmem_tensor((8,), Uint32)
+                    words2 = cute.make_rmem_tensor((8,), Uint32)
+                    scale_word = Uint32(0)
+                    scale_word2 = Uint32(0)
+                    for g in cutlass.range_constexpr(4):
+                        vals = cute.make_rmem_tensor((16,), Float32)
+                        for v in cutlass.range_constexpr(2):
+                            gw = ld_shared_v4_u32(row_base + Int32(32 * g + 16 * v))
+                            uw = ld_shared_v4_u32(
+                                row_base + Int32(256 + 32 * g + 16 * v)
+                            )
+                            for i in cutlass.range_constexpr(4):
+                                g0, g1 = bfloat2_to_float2_scaled(gw[i], Float32(1.0))
+                                u0, u1 = bfloat2_to_float2_scaled(uw[i], Float32(1.0))
+                                vals[8 * v + 2 * i] = self._activate(g0, u0)
+                                vals[8 * v + 2 * i + 1] = self._activate(g1, u1)
+                        out = _quantize_terms(vals, quant_gs, self.terms, self.fast_quant)
+                        words[2 * g] = out[0][0]
+                        words[2 * g + 1] = out[0][1]
+                        scale_word = scale_word | (out[0][2] << Uint32(8 * g))
+                        if cutlass.const_expr(self.terms == 2):
+                            words2[2 * g] = out[1][0]
+                            words2[2 * g + 1] = out[1][1]
+                            scale_word2 = scale_word2 | (out[1][2] << Uint32(8 * g))
+                    k64 = n_tile * Int32(2) + half
+                    q_off = Int64(route) * Int64(self.intermediate_size // 8) + Int64(
+                        k64 * Int32(8)
+                    )
+                    sf_off = Int64(route) * Int64(self.intermediate_size // 64) + Int64(
+                        k64
+                    )
+                    _store_slice(
+                        get_ptr_as_int64(out_q, q_off),
+                        get_ptr_as_int64(out_sf, sf_off),
+                        words,
+                        scale_word,
+                    )
+                    if cutlass.const_expr(self.terms == 2):
+                        _store_slice(
+                            get_ptr_as_int64(out_q2, q_off),
+                            get_ptr_as_int64(out_sf2, sf_off),
+                            words2,
+                            scale_word2,
+                        )
 
     @cute.jit
     def _round(self, x: Float32) -> Float32:
