@@ -192,6 +192,26 @@ def test_small_m_occupancy_rejects_other_values(monkeypatch) -> None:
         _small_m_residency("e4m3_k16")
 
 
+def test_control_snapshot_w4a16_small_m_occupancy_override(monkeypatch) -> None:
+    from b12x.moe.fused_moe import _preparation
+
+    monkeypatch.delenv("B12X_W4A16_SMALL_M_OCCUPANCY", raising=False)
+    assert _preparation._control_snapshot()["w4a16_small_m_occupancy"] == 1
+    assert (
+        _preparation._control_snapshot(w4a16_small_m_occupancy_override=2)[
+            "w4a16_small_m_occupancy"
+        ]
+        == 2
+    )
+    monkeypatch.setenv("B12X_W4A16_SMALL_M_OCCUPANCY", "2")
+    assert (
+        _preparation._control_snapshot(w4a16_small_m_occupancy_override=1)[
+            "w4a16_small_m_occupancy"
+        ]
+        == 1
+    )
+
+
 def test_fc1_pipeline_override_preserves_fc2_and_compile_identity():
     from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
 

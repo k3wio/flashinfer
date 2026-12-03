@@ -134,6 +134,7 @@ def _control_snapshot(
     a4_prefill: bool | None = None,
     *,
     a4_prefill_terms_override: int | None = None,
+    w4a16_small_m_occupancy_override: int | None = None,
 ) -> FrozenMapping:
     """Capture host controls once while declaring the immutable query."""
     from . import _impl
@@ -172,7 +173,11 @@ def _control_snapshot(
             if roofline_on
             else "w2a16",
             "trellis_decode_table": trellis_decode_table(),
-            "w4a16_small_m_occupancy": _w4a16_small_m_occupancy(),
+            "w4a16_small_m_occupancy": (
+                int(w4a16_small_m_occupancy_override)
+                if w4a16_small_m_occupancy_override is not None
+                else _w4a16_small_m_occupancy()
+            ),
             "w4a16_fp32_topk_weights": _FP32_TOPK_WEIGHTS,
             "w4a16_a4_prefill_enabled": a4_enabled,
             "w4a16_a4_prefill_terms": resolved_a4_terms,
@@ -1580,6 +1585,12 @@ def plan(
             raise TypeError("a4_prefill_terms must be an integer (1 or 2)")
         if a4_terms_override not in (1, 2):
             raise ValueError("a4_prefill_terms must be 1 or 2")
+    w4a16_small_m_occupancy_override = invocation.get("w4a16_small_m_occupancy")
+    if w4a16_small_m_occupancy_override is not None:
+        if type(w4a16_small_m_occupancy_override) is not int:
+            raise TypeError("w4a16_small_m_occupancy must be an integer (1 or 2)")
+        if w4a16_small_m_occupancy_override not in (1, 2):
+            raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
     if activation_mode is not None:
         if invocation.get("a4_prefill") is True or a4_terms_override is not None:
             raise ValueError(
@@ -1589,6 +1600,7 @@ def plan(
     controls = _control_snapshot(
         experts.plan.activation.a4_prefill,
         a4_prefill_terms_override=a4_terms_override,
+        w4a16_small_m_occupancy_override=w4a16_small_m_occupancy_override,
     )
     if a4_terms_override is not None and (
         invocation.get("a4_prefill") is False
