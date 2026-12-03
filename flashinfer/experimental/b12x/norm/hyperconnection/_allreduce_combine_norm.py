@@ -19,7 +19,9 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.memory import (
+    ld_global_nc_v4_u32,
     ld_global_v4_u32,
+    prefetch_global_l2,
     shared_ptr_to_u32,
     st_global_v4_u32,
     u32_as_f32,
@@ -336,10 +338,14 @@ class ClusterGrAllReduceCombineNorm:
         )
         cta_sq = smem.allocate_tensor(Float32, cute.make_layout((4,)), 16)
         cta_sq_u32 = shared_ptr_to_u32(cta_sq.iterator)
+        steer_red = smem.allocate_tensor(
+            Float32, cute.make_layout((2, 32), stride=(32, 1)), 16
+        )
         cta_dots = smem.allocate_tensor(Float32, cute.make_layout((2,)), 16)
         cta_dots_u32 = shared_ptr_to_u32(cta_dots.iterator)
 
         slot_table = peer_ptrs
+        self_signal = Int64(0)
         if const_expr(self.device_slot_selection):
             self_signal = Int64(signal_ptrs[self.rank])
             generation = ld_relaxed_gpu_u32(
@@ -348,12 +354,6 @@ class ClusterGrAllReduceCombineNorm:
             generation = sync_threads_after_u32(generation)
             slot = (generation + Uint32(self.slot_bias)) % Uint32(2)
             slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
-            if tid == Int32(0):
-                plain_graph_epoch_arrive(
-                    self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
-                    self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
-                    Uint32(gdim_x) * Uint32(gdim_y),
-                )
 
         row_bytes = Int64(self.hidden * 2)
         state_base = Int64(state_ptr.toint()) + Int64(row) * Int64(4) * row_bytes
@@ -414,7 +414,38 @@ class ClusterGrAllReduceCombineNorm:
                     cute.arch.sync_threads()
                     cute.arch.griddepcontrol_launch_dependents()
 
-                # Overlap 4-stream residual preload and injection scale computation while PCIe TLPs are in flight.
+                # Overlap epoch arrival, 4-stream residual preload, injection scales,
+                # and L2 prefetches of cold static norm_weight/basis with the 5-8 us PCIe RTT.
+                if const_expr(self.device_slot_selection):
+                    if tid == Int32(0):
+                        plain_graph_epoch_arrive(
+                            self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
+                            self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
+                            Uint32(gdim_x) * Uint32(gdim_y),
+                        )
+                if const_expr(self.emit_norm):
+                    norm_elem_bytes_pf = 2 if self.norm_is_bf16 else 4
+                    norm_row_bytes_pf = Int64(self.hidden * norm_elem_bytes_pf)
+                    if const_expr(self.norm_is_bf16):
+                        if (pack & Int32(7)) == Int32(0):
+                            for s in cutlass.range_constexpr(4):
+                                prefetch_global_l2(
+                                    norm_base + Int64(s) * norm_row_bytes_pf + boff
+                                )
+                    else:
+                        if (pack & Int32(3)) == Int32(0):
+                            w_boff_pf = Int64(pack) * Int64(32)
+                            for s in cutlass.range_constexpr(4):
+                                prefetch_global_l2(
+                                    norm_base + Int64(s) * norm_row_bytes_pf + w_boff_pf
+                                )
+                if const_expr(self.has_steering):
+                    if steering_strength != Float32(0.0) and (pack & Int32(3)) == Int32(0):
+                        basis_base_pf = Int64(basis_ptr.toint())
+                        basis_row_bytes_pf = Int64(self.hidden * 4)
+                        b_boff_pf = Int64(pack) * Int64(32)
+                        prefetch_global_l2(basis_base_pf + b_boff_pf)
+                        prefetch_global_l2(basis_base_pf + basis_row_bytes_pf + b_boff_pf)
                 for s in cutlass.range_constexpr(4):
                     rw = ld_global_v4_u32(state_base + Int64(s) * row_bytes + boff)
                     for wd in cutlass.range_constexpr(4):
@@ -479,6 +510,37 @@ class ClusterGrAllReduceCombineNorm:
                     st_relaxed_sys_global_v4_u32(
                         dst_addr, self_enc0, self_enc1, self_enc2, self_enc3
                     )
+
+                if const_expr(self.device_slot_selection):
+                    if tid == Int32(0):
+                        plain_graph_epoch_arrive(
+                            self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
+                            self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
+                            Uint32(gdim_x) * Uint32(gdim_y),
+                        )
+                if const_expr(self.emit_norm):
+                    norm_elem_bytes_pf = 2 if self.norm_is_bf16 else 4
+                    norm_row_bytes_pf = Int64(self.hidden * norm_elem_bytes_pf)
+                    if const_expr(self.norm_is_bf16):
+                        if (pack & Int32(7)) == Int32(0):
+                            for s in cutlass.range_constexpr(4):
+                                prefetch_global_l2(
+                                    norm_base + Int64(s) * norm_row_bytes_pf + boff
+                                )
+                    else:
+                        if (pack & Int32(3)) == Int32(0):
+                            w_boff_pf = Int64(pack) * Int64(32)
+                            for s in cutlass.range_constexpr(4):
+                                prefetch_global_l2(
+                                    norm_base + Int64(s) * norm_row_bytes_pf + w_boff_pf
+                                )
+                if const_expr(self.has_steering):
+                    if steering_strength != Float32(0.0) and (pack & Int32(3)) == Int32(0):
+                        basis_base_pf = Int64(basis_ptr.toint())
+                        basis_row_bytes_pf = Int64(self.hidden * 4)
+                        b_boff_pf = Int64(pack) * Int64(32)
+                        prefetch_global_l2(basis_base_pf + b_boff_pf)
+                        prefetch_global_l2(basis_base_pf + basis_row_bytes_pf + b_boff_pf)
 
                 for s in cutlass.range_constexpr(4):
                     rw = ld_global_v4_u32(state_base + Int64(s) * row_bytes + boff)
@@ -574,14 +636,13 @@ class ClusterGrAllReduceCombineNorm:
                 b_boff = Int64(pack) * Int64(32)
                 b0 = cute.make_rmem_tensor((8,), Float32)
                 b1 = cute.make_rmem_tensor((8,), Float32)
-                yv = cute.make_rmem_tensor((8,), Float32)
                 dot0 = Float32(0.0)
                 dot1 = Float32(0.0)
                 if active:
-                    b0_lo = ld_global_v4_u32(basis_base + b_boff)
-                    b0_hi = ld_global_v4_u32(basis_base + b_boff + Int64(16))
-                    b1_lo = ld_global_v4_u32(basis_base + basis_row_bytes + b_boff)
-                    b1_hi = ld_global_v4_u32(
+                    b0_lo = ld_global_nc_v4_u32(basis_base + b_boff)
+                    b0_hi = ld_global_nc_v4_u32(basis_base + b_boff + Int64(16))
+                    b1_lo = ld_global_nc_v4_u32(basis_base + basis_row_bytes + b_boff)
+                    b1_hi = ld_global_nc_v4_u32(
                         basis_base + basis_row_bytes + b_boff + Int64(16)
                     )
                     for e in cutlass.range_constexpr(4):
@@ -591,26 +652,24 @@ class ClusterGrAllReduceCombineNorm:
                         b1[4 + e] = u32_as_f32(b1_hi[e])
                     for wd in cutlass.range_constexpr(4):
                         lo, hi = unpack_bf16x2(xw[wd])
-                        yv[wd * 2] = lo
-                        yv[wd * 2 + 1] = hi
                         dot0 += lo * b0[wd * 2] + hi * b0[wd * 2 + 1]
                         dot1 += lo * b1[wd * 2] + hi * b1[wd * 2 + 1]
 
                 w0 = _warp_allreduce_sum(dot0)
                 w1 = _warp_allreduce_sum(dot1)
                 if lane == Int32(0):
-                    warp_red[0, warp] = w0
-                    warp_red[1, warp] = w1
+                    steer_red[0, warp] = w0
+                    steer_red[1, warp] = w1
                 cute.arch.sync_threads()
-                if warp == Int32(0):
-                    c0 = warp_red[0, lane] if lane < self.num_warps else Float32(0.0)
-                    c1 = warp_red[1, lane] if lane < self.num_warps else Float32(0.0)
-                    c0 = _warp_allreduce_sum(c0)
-                    c1 = _warp_allreduce_sum(c1)
-                    if lane == Int32(0):
-                        cta_dots[0] = c0
-                        cta_dots[1] = c1
                 if const_expr(self.cluster_size > 1):
+                    if warp == Int32(0):
+                        c0 = steer_red[0, lane] if lane < self.num_warps else Float32(0.0)
+                        c1 = steer_red[1, lane] if lane < self.num_warps else Float32(0.0)
+                        c0 = _warp_allreduce_sum(c0)
+                        c1 = _warp_allreduce_sum(c1)
+                        if lane == Int32(0):
+                            cta_dots[0] = c0
+                            cta_dots[1] = c1
                     cute.arch.cluster_arrive()
                     cute.arch.cluster_wait()
                     tot0 = Float32(0.0)
@@ -619,21 +678,20 @@ class ClusterGrAllReduceCombineNorm:
                         tot0 += _ld_dsm_f32(cta_dots_u32, Int32(cr))
                         tot1 += _ld_dsm_f32(cta_dots_u32 + Uint32(4), Int32(cr))
                 else:
-                    cute.arch.sync_threads()
-                    tot0 = cta_dots[0]
-                    tot1 = cta_dots[1]
+                    c0 = steer_red[0, lane] if lane < self.num_warps else Float32(0.0)
+                    c1 = steer_red[1, lane] if lane < self.num_warps else Float32(0.0)
+                    tot0 = _warp_allreduce_sum(c0)
+                    tot1 = _warp_allreduce_sum(c1)
                 if active:
                     coeff0 = eff_scale * tot0
                     coeff1 = eff_scale * tot1
                     for wd in cutlass.range_constexpr(4):
                         e0 = wd * 2
                         e1 = e0 + 1
-                        n0 = yv[e0] - coeff0 * b0[e0] - coeff1 * b1[e0]
-                        n1 = yv[e1] - coeff0 * b0[e1] - coeff1 * b1[e1]
+                        lo, hi = unpack_bf16x2(xw[wd])
+                        n0 = lo - coeff0 * b0[e0] - coeff1 * b1[e0]
+                        n1 = hi - coeff0 * b0[e1] - coeff1 * b1[e1]
                         xw[wd] = pack_f32x2_to_bf16x2(n0, n1)
-                if const_expr(self.emit_norm):
-                    # Ensure all threads finish reading cta_dots before warp_red reuse.
-                    cute.arch.sync_threads()
 
         # Step C: 4-stream GR residual injection: R_s = BF16(state_s + 2*sigmoid(logit_s/4)*y).
         sq = cute.make_rmem_tensor((4,), Float32)
@@ -676,16 +734,16 @@ class ClusterGrAllReduceCombineNorm:
                 if lane == Int32(0):
                     warp_red[s, warp] = ws
             cute.arch.sync_threads()
-            if warp == Int32(0):
-                for s in cutlass.range_constexpr(4):
-                    ct = warp_red[s, lane] if lane < self.num_warps else Float32(0.0)
-                    ct = _warp_allreduce_sum(ct)
-                    if lane == Int32(0):
-                        cta_sq[s] = ct
+            inv_rms = cute.make_rmem_tensor((4,), Float32)
             if const_expr(self.cluster_size > 1):
+                if warp == Int32(0):
+                    for s in cutlass.range_constexpr(4):
+                        ct = warp_red[s, lane] if lane < self.num_warps else Float32(0.0)
+                        ct = _warp_allreduce_sum(ct)
+                        if lane == Int32(0):
+                            cta_sq[s] = ct
                 cute.arch.cluster_arrive()
                 cute.arch.cluster_wait()
-                inv_rms = cute.make_rmem_tensor((4,), Float32)
                 for s in cutlass.range_constexpr(4):
                     tot = Float32(0.0)
                     for cr in cutlass.range_constexpr(self.cluster_size):
@@ -695,11 +753,11 @@ class ClusterGrAllReduceCombineNorm:
                         fastmath=True,
                     )
             else:
-                cute.arch.sync_threads()
-                inv_rms = cute.make_rmem_tensor((4,), Float32)
                 for s in cutlass.range_constexpr(4):
+                    ct = warp_red[s, lane] if lane < self.num_warps else Float32(0.0)
+                    tot = _warp_allreduce_sum(ct)
                     inv_rms[s] = cute.math.rsqrt(
-                        cta_sq[s] / Float32(self.hidden) + Float32(self.norm_eps),
+                        tot / Float32(self.hidden) + Float32(self.norm_eps),
                         fastmath=True,
                     )
 
@@ -712,7 +770,7 @@ class ClusterGrAllReduceCombineNorm:
                     inv_s = inv_rms[s]
                     if norm_aligned:
                         if const_expr(self.norm_is_bf16):
-                            ww = ld_global_v4_u32(
+                            ww = ld_global_nc_v4_u32(
                                 norm_base + Int64(s) * norm_row_bytes + boff
                             )
                             for wd in cutlass.range_constexpr(4):
@@ -727,10 +785,10 @@ class ClusterGrAllReduceCombineNorm:
                                 )
                         else:
                             w_boff = Int64(pack) * Int64(32)
-                            w_lo = ld_global_v4_u32(
+                            w_lo = ld_global_nc_v4_u32(
                                 norm_base + Int64(s) * norm_row_bytes + w_boff
                             )
-                            w_hi = ld_global_v4_u32(
+                            w_hi = ld_global_nc_v4_u32(
                                 norm_base
                                 + Int64(s) * norm_row_bytes
                                 + w_boff
@@ -914,7 +972,7 @@ def compile_fused_allreduce_combine_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.hyperconnection.fused_allreduce_combine_norm", 2, key
+                    "norm.hyperconnection.fused_allreduce_combine_norm", 3, key
                 ),
             )
 

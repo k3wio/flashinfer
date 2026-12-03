@@ -8,7 +8,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Boolean, Float32, Int32, Int64, Uint32
+from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -102,7 +102,8 @@ class _StableSelectionBody:
             global_id = group_offset + column - carry
             if column < carry:
                 global_id = prior_ids[base + column.to(Int64)].to(Int32)
-            values[base + destination.to(Int64)] = value
+            if cutlass.const_expr(not self.indices_only):
+                values[base + destination.to(Int64)] = value
             ids[base + destination.to(Int64)] = global_id
         elif is_tie:
             tie_rank = tp_cur
@@ -114,7 +115,8 @@ class _StableSelectionBody:
                 global_id = group_offset + column - carry
                 if column < carry:
                     global_id = prior_ids[base + column.to(Int64)].to(Int32)
-                values[base + destination.to(Int64)] = value
+                if cutlass.const_expr(not self.indices_only):
+                    values[base + destination.to(Int64)] = value
                 ids[base + destination.to(Int64)] = global_id
         return gp_cur, tp_cur
 
@@ -210,7 +212,7 @@ class _StableSelectionBody:
             span = tiles * tile_elems
             start = warp * span
             ng, nt = Int32(0), Int32(0)
-            hit_mask = Uint32(0)
+            hit_mask = Uint64(0)
             for tile in cutlass.range(tiles):
                 col0 = start + tile * tile_elems + lane * Int32(4)
                 g0 = Boolean(False)
@@ -236,8 +238,8 @@ class _StableSelectionBody:
                     t3 = (col0 + Int32(3) < length) & (v3 == cutoff)
                     any_hit = g0 | g1 | g2 | g3 | t0 | t1 | t2 | t3
                 if cute.arch.vote_ballot_sync(any_hit) != Uint32(0):
-                    if tile < Int32(32):
-                        hit_mask = hit_mask | (Uint32(1) << Uint32(tile))
+                    if tile < Int32(64):
+                        hit_mask = hit_mask | (Uint64(1) << Uint64(tile))
                     ng += (
                         Int32(g0) + Int32(g1) + Int32(g2) + Int32(g3)
                     )
@@ -287,8 +289,8 @@ class _StableSelectionBody:
                 )
                 lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
                 for tile in cutlass.range(tiles):
-                    tile_may_hit = (tile >= Int32(32)) | (
-                        ((hit_mask >> Uint32(tile)) & Uint32(1)) != Uint32(0)
+                    tile_may_hit = (tile >= Int32(64)) | (
+                        ((hit_mask >> Uint64(tile)) & Uint64(1)) != Uint64(0)
                     )
                     if tile_may_hit:
                         col0 = start + tile * tile_elems + lane * Int32(4)
@@ -479,7 +481,7 @@ def compile_stable_selection(budget, device, input_order=False, indices_only=Fal
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "attention.qsa.stable_selection",
-                5,
+                6,
                 compile_key,
             ),
         )
