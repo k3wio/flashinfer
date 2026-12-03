@@ -1377,6 +1377,8 @@ class TPMoEFP4Binding:
     kernel_workspace: torch.Tensor | None = None
     prequant_a_values: torch.Tensor | None = None
     prequant_a_scales: torch.Tensor | None = None
+    prequant_a4_x_q: torch.Tensor | None = None
+    prequant_a4_x_sf: torch.Tensor | None = None
     # Preserve the route geometry selected by the caller-owned scratch plan.
     # Re-running the live-batch heuristic here can select a smaller block than
     # the arena was sized for (for example, planned 64 versus live 48).
@@ -15049,6 +15051,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 intermediate_cache2=intermediate_cache2,
                 output=scatter_output,
                 launches=a4_launches,
+                prequant_x_q=binding.prequant_a4_x_q,
+                prequant_x_sf=binding.prequant_a4_x_sf,
             )
         result = run_w4a16_moe(
             a,

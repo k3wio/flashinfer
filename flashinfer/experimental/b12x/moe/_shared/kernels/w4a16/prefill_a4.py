@@ -1828,6 +1828,73 @@ def a4_prefill_fits(
     )
 
 
+def run_w4a16_a4_quant(
+    a: torch.Tensor,
+    *,
+    a1_gscale: torch.Tensor,
+    x_q: torch.Tensor,
+    x_sf: torch.Tensor,
+    launches: W4A16A4PrefillLaunches,
+) -> None:
+    """Quantize BF16 ``[rows, K]`` into A4-packed ``x_q`` and ``x_sf`` (``terms == 1``)."""
+    from cutlass.cute.runtime import make_ptr
+
+    from b12x._lib.utils.device import current_cuda_stream
+
+    if launches.terms != 1:
+        raise ValueError("standalone A4 packed quantization requires terms == 1")
+    if a.ndim != 2 or a.dtype != torch.bfloat16 or not a.is_contiguous():
+        raise ValueError("run_w4a16_a4_quant requires contiguous 2D BF16 input")
+    rows, hidden = int(a.shape[0]), int(a.shape[1])
+    if hidden != launches.hidden_size:
+        raise ValueError(
+            f"A4 packed quantization hidden mismatch: expected {launches.hidden_size}, got {hidden}"
+        )
+    if (
+        x_q.shape != (rows, hidden // 8)
+        or x_q.dtype != torch.int32
+        or not x_q.is_contiguous()
+        or x_q.device != a.device
+    ):
+        raise ValueError(
+            f"x_q must be contiguous int32 [{rows}, {hidden // 8}] on {a.device}"
+        )
+    if (
+        x_sf.shape != (rows, hidden // 64)
+        or x_sf.dtype != torch.int32
+        or not x_sf.is_contiguous()
+        or x_sf.device != a.device
+    ):
+        raise ValueError(
+            f"x_sf must be contiguous int32 [{rows}, {hidden // 64}] on {a.device}"
+        )
+    if (
+        a1_gscale.dtype != torch.float32
+        or a1_gscale.device != a.device
+        or a1_gscale.numel() == 0
+    ):
+        raise ValueError(
+            f"a1_gscale must be a non-empty float32 tensor on {a.device}"
+        )
+    if rows == 0:
+        return
+    if a.data_ptr() % 16 != 0 or x_q.data_ptr() % 16 != 0:
+        raise ValueError("run_w4a16_a4_quant requires 16-byte aligned a and x_q")
+    stream = current_cuda_stream()
+    a1 = a1_gscale.view(-1)
+    u32 = cutlass.Uint32
+    launches.quant(
+        make_ptr(cutlass.BFloat16, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float32, a1.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(u32, x_q.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(u32, x_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(u32, x_q.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(u32, x_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+        Int32(rows),
+        stream,
+    )
+
+
 def run_w4a16_a4_prefill(
     a: torch.Tensor,
     prepared,
@@ -1840,6 +1907,8 @@ def run_w4a16_a4_prefill(
     intermediate_cache2: torch.Tensor,
     output: torch.Tensor,
     launches: W4A16A4PrefillLaunches,
+    prequant_x_q: torch.Tensor | None = None,
+    prequant_x_sf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Route pack (128) -> NVFP4 quant -> A4 FC1 -> A4 FC2 -> FP32-weighted top-k sum.
 
@@ -1897,16 +1966,46 @@ def run_w4a16_a4_prefill(
     s13 = prepared.w13_scale.view(torch.uint8)
     s2 = prepared.w2_scale.view(torch.uint8)
     u32 = cutlass.Uint32
-    launches.quant(
-        ptr(cutlass.BFloat16, a),
-        ptr(cutlass.Float32, a1, 4),
-        ptr(u32, x_q),
-        ptr(u32, x_sf, 4),
-        ptr(u32, x_q2),
-        ptr(u32, x_sf2, 4),
-        Int32(tokens),
-        stream,
-    )
+    if prequant_x_q is not None or prequant_x_sf is not None:
+        if prequant_x_q is None or prequant_x_sf is None:
+            raise ValueError("prequant_x_q and prequant_x_sf must both be provided")
+        if launches.terms != 1:
+            raise ValueError("prequantized A4 prefill requires terms == 1")
+        exp_q = (tokens, launches.hidden_size // 8)
+        exp_sf = (tokens, launches.hidden_size // 64)
+        if (
+            prequant_x_q.shape != exp_q
+            or prequant_x_q.dtype != torch.int32
+            or not prequant_x_q.is_contiguous()
+            or prequant_x_q.device != output.device
+        ):
+            raise ValueError(
+                f"prequant_x_q must be contiguous int32 {exp_q} on {output.device}"
+            )
+        if (
+            prequant_x_sf.shape != exp_sf
+            or prequant_x_sf.dtype != torch.int32
+            or not prequant_x_sf.is_contiguous()
+            or prequant_x_sf.device != output.device
+        ):
+            raise ValueError(
+                f"prequant_x_sf must be contiguous int32 {exp_sf} on {output.device}"
+            )
+        x_q = prequant_x_q
+        x_sf = prequant_x_sf
+        x_q2 = x_q
+        x_sf2 = x_sf
+    else:
+        launches.quant(
+            ptr(cutlass.BFloat16, a),
+            ptr(cutlass.Float32, a1, 4),
+            ptr(u32, x_q),
+            ptr(u32, x_sf, 4),
+            ptr(u32, x_q2),
+            ptr(u32, x_sf2, 4),
+            Int32(tokens),
+            stream,
+        )
     if launches.fused_sum == "bf16":
         output.zero_()
         fc2_bf16 = output.view(-1)
@@ -2007,4 +2106,5 @@ __all__ = [
     "a4_prefill_supported",
     "compile_w4a16_a4_prefill",
     "run_w4a16_a4_prefill",
+    "run_w4a16_a4_quant",
 ]

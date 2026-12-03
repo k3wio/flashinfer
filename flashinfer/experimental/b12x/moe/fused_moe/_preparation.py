@@ -1404,6 +1404,8 @@ class _FusedMoeState:
         weight_views_cache = kwargs.pop("_weight_views_cache", None)
         prequant_a_values = kwargs.pop("prequant_a_values", None)
         prequant_a_scales = kwargs.pop("prequant_a_scales", None)
+        prequant_a4_x_q = kwargs.pop("prequant_a4_x_q", None)
+        prequant_a4_x_sf = kwargs.pop("prequant_a4_x_sf", None)
         if experts is not self.experts:
             raise ValueError("prepared experts differ from the plan declaration")
         kwargs["a4_prefill"] = self._precision_choice(kwargs.get("a4_prefill"))
@@ -1440,6 +1442,8 @@ class _FusedMoeState:
             weight_views_cache=weight_views_cache,
             prequant_a_values=prequant_a_values,
             prequant_a_scales=prequant_a_scales,
+            prequant_a4_x_q=prequant_a4_x_q,
+            prequant_a4_x_sf=prequant_a4_x_sf,
         )
         if (
             self.experts.plan.activation.a4_prefill is not None
