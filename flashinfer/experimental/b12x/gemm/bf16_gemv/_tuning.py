@@ -175,7 +175,18 @@ def _prefill_eligible(query):
 
 
 def _device_sm_count(device) -> int | None:
-    return getattr(device, "sm_count", None) if device is not None else None
+    if device is None:
+        return None
+    sm_count = getattr(device, "sm_count", None)
+    if sm_count is None:
+        identity = getattr(device, "identity", None)
+        sm_count = getattr(identity, "sm_count", None)
+    return sm_count
+
+
+def _weight_bytes(query) -> int:
+    elem_bytes = 4 if query.weight_dtype == "float32" else 2
+    return query.in_features * query.out_features * elem_bytes
 
 
 def default_config(query, device):
@@ -191,24 +202,24 @@ def default_config(query, device):
         and query.out_features <= 4096
     ):
         n_blocks = (query.out_features + 15) // 16
-        if n_blocks < sm_count // 2:
-            tc_splits = _tc_split_k_candidates(query)
-            if any(sk > 1 for sk in tc_splits):
-                weight_bytes = query.in_features * query.out_features * 2
-                dram_floor = (
-                    96
-                    if (
-                        weight_bytes >= (1 << 20)
-                        and any(n_blocks * sk >= 96 for sk in tc_splits)
-                    )
-                    else 0
+        tc_splits = _tc_split_k_candidates(query, device)
+        if n_blocks < sm_count // 2 and any(sk > 1 for sk in tc_splits):
+            dram_floor = (
+                96
+                if (
+                    _weight_bytes(query) >= (1 << 20)
+                    and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
                 )
-                target_ctas = max(min(96, sm_count // 2), dram_floor)
-                best_sk = next(
-                    (sk for sk in tc_splits if n_blocks * sk >= target_ctas),
-                    tc_splits[-1],
-                )
-                return GemvConfig(backend="tc", split_k=best_sk)
+                else 0
+            )
+            target_ctas = max(min(96, sm_count // 2), dram_floor)
+            best_sk = next(
+                (sk for sk in tc_splits if n_blocks * sk >= target_ctas),
+                tc_splits[-1],
+            )
+            return GemvConfig(backend="tc", split_k=best_sk)
+        if 1 in tc_splits and query.max_rows > 8:
+            return GemvConfig(backend="tc", split_k=1)
     if _torch_eligible(query) and query.max_rows > 8:
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64
@@ -220,11 +231,6 @@ def default_config(query, device):
     ):
         return GemvConfig(backend="mma")
     rows_per_tile = 8
-    high_sm_dram = (
-        sm_count is not None
-        and sm_count >= 96
-        and query.in_features * query.out_features * 2 >= (1 << 20)
-    )
     if (
         query.source_dtype == query.weight_dtype == "bfloat16"
         and query.in_features == 5120
@@ -234,7 +240,6 @@ def default_config(query, device):
         and query.source_aligned
         and query.weight_contiguous
         and query.weight_aligned
-        and not (high_sm_dram and query.max_rows >= 6)
     ):
         rows_per_tile = 2 if query.out_features == 32 else 4
     block_threads = 128
@@ -382,24 +387,16 @@ def _parameters(query, device):
 
     sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
-    weight_bytes = query.in_features * query.out_features * 2
-    high_sm_dram = (
-        sm_count is not None
-        and sm_count >= 96
-        and weight_bytes >= (1 << 20)
-    )
+    weight_bytes = _weight_bytes(query)
     min_dram_ctas = (
         96
-        if (high_sm_dram and any(n_blocks * sk >= 96 for sk in tc_splits))
+        if (
+            sm_count is not None
+            and sm_count >= 96
+            and weight_bytes >= (1 << 20)
+            and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
+        )
         else 0
-    )
-    tc_prefers_over_simt = (
-        high_sm_dram
-        and _tc_eligible(query)
-        and 6 <= query.max_rows <= 32
-        and query.out_features <= 4096
-        and n_blocks < sm_count // 2
-        and any(sk > 1 for sk in tc_splits)
     )
 
     prefill_large = (
@@ -429,10 +426,11 @@ def _parameters(query, device):
         # two-kernel split-K which is slower in cold DRAM across 93 layers.
         # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
         # Similarly, on >=96-SM GPUs (RTX PRO 5000 110 SMs / PRO 6000 188 SMs),
-        # DRAM-bound weights (>=1 MiB) need at least 96 CTAs to hide GDDR7
-        # latency; hot-L2 tuning otherwise picks under-occupied split_k (e.g.
-        # 48 CTAs for router N=384) or multi-wave SIMT (rows_per_tile=1) which
-        # re-reads weights with evict_first up to M times in cold DRAM.
+        # DRAM-bound weights (>=1 MiB) need at least 96 CTAs when using split-K
+        # (`split_k > 1`) to hide GDDR7 latency; hot-L2 tuning otherwise picks
+        # under-occupied split_k (e.g. 42 CTAs for N=336 or 48 CTAs for N=384).
+        # Single-launch `split_k == 1` is exempt (zero memset/reduction), and
+        # DSMEM-eligible `split_k in (2, 4)` with >= 80 CTAs stays eligible.
         efficiency_predicates=(
             lambda choice: (
                 (choice["backend"] != "mma" or _mma_preferred(query))
@@ -455,22 +453,13 @@ def _parameters(query, device):
                 )
                 and not (
                     choice["backend"] == "tc"
+                    and choice["split_k"] > 1
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
                     and not (
                         choice["split_k"] in (2, 4)
                         and n_blocks * choice["split_k"] >= 80
                     )
-                )
-                and not (
-                    choice["backend"] == "simt"
-                    and tc_prefers_over_simt
-                )
-                and not (
-                    choice["backend"] == "simt"
-                    and high_sm_dram
-                    and 6 <= query.max_rows <= 32
-                    and choice["rows_per_tile"] < min(query.max_rows, 8)
                 )
             ),
         ),
@@ -508,7 +497,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=24,
+    candidate_contract_version=25,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

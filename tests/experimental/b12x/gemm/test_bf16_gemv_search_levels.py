@@ -13,7 +13,7 @@ from b12x.gemm.bf16_gemv._tuning import (
     TUNING,
     _tc_split_k_candidates,
 )
-from b12x.preparation import DeviceIdentity
+from b12x.preparation import DetectedDevice, DeviceIdentity
 
 
 def query(**changes):
@@ -256,13 +256,14 @@ def test_large_n_prefill_exposes_tk128_tiles_and_validates_prefill_tile():
         )
 
 
-def test_sm120_110sm_dram_bound_decode_prefers_tc_over_simt():
+def test_sm120_110sm_dram_bound_decode_split_k_floor_exempts_sk1_and_keeps_simt():
     pro5000 = DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell")
+    pro6000 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
     gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
 
-    for n, k in ((336, 10240), (512, 2560)):
+    for n, k, expect_sk1 in ((336, 10240, False), (512, 2560, True), (1024, 512, True)):
         n_blocks = (n + 15) // 16
-        for rows in (1, 3, 6, 8, 16, 32):
+        for rows in (1, 3, 6, 8, 12, 16, 32):
             q = replace(
                 query(),
                 max_rows=rows,
@@ -272,29 +273,23 @@ def test_sm120_110sm_dram_bound_decode_prefers_tc_over_simt():
             )
             default = TUNING.default_config(q, pro5000)
             selected = {cfg for _, cfg in TUNING.choices(q, pro5000)}
-            # Default must always belong to the default-effort candidate set.
             assert default in selected
-            if rows <= 16:
-                assert default.backend == "tc"
-                assert n_blocks * default.split_k >= 96
-            else:
-                assert default.backend == "torch"
-            # All TC candidates on 110-SM DRAM-bound shapes must satisfy the 96-CTA floor,
-            # except DSMEM-eligible sk in (2, 4) with >= 80 CTAs (e.g. N=336 sk=4 -> 84 CTAs).
+            assert {
+                cfg for _, cfg in TUNING.choices(replace(q, autotune_effort="off"), pro5000)
+            } == {default}
             tc_selected = {cfg for cfg in selected if cfg.backend == "tc"}
             assert tc_selected
+            assert any(cfg.split_k == 1 for cfg in tc_selected) is expect_sk1
+            # All split_k > 1 TC candidates on 110-SM DRAM-bound shapes satisfy the 96-CTA floor
+            # (or DSMEM-eligible sk in (2, 4) with >= 80 CTAs); split_k == 1 is exempt.
             assert all(
-                n_blocks * cfg.split_k >= 96
+                cfg.split_k == 1
+                or n_blocks * cfg.split_k >= 96
                 or (cfg.split_k in (2, 4) and n_blocks * cfg.split_k >= 80)
                 for cfg in tc_selected
             )
-            # Multi-row decode (M=6..32) prunes SIMT to avoid hot-L2 rows_per_tile=1 re-reads,
-            # while M=1..5 keeps SIMT eligible where it matches or beats split-K TC in-graph.
-            if rows >= 6:
-                assert not any(cfg.backend == "simt" for cfg in selected)
-            else:
-                assert any(cfg.backend == "simt" for cfg in selected)
-            # Audit restores SIMT candidates for inspection.
+            # SIMT stays unpruned (beats split-K TC on shapes like 384x5120 M=6,8).
+            assert any(cfg.backend == "simt" for cfg in selected)
             audit_selected = {
                 cfg
                 for _, cfg in TUNING.choices(
@@ -302,10 +297,24 @@ def test_sm120_110sm_dram_bound_decode_prefers_tc_over_simt():
                 )
             }
             assert selected <= audit_selected
-            assert any(cfg.backend == "simt" for cfg in audit_selected)
-            # 48-SM GB10 remains unaffected and keeps SIMT candidates.
             gb10_selected = {cfg for _, cfg in TUNING.choices(q, gb10)}
             assert any(cfg.backend == "simt" for cfg in gb10_selected)
+
+    # DetectedDevice and partial stubs without .sm_count work cleanly.
+    detected = DetectedDevice(0, pro6000)
+    stub = SimpleNamespace(compute_capability=(12, 0))
+    q_det = replace(query(), max_rows=8, in_features=10240, out_features=336)
+    assert TUNING.default_config(q_det, detected) == TUNING.default_config(q_det, pro6000)
+    assert TUNING.default_config(q_det, stub) in {
+        cfg for _, cfg in TUNING.choices(q_det, stub)
+    }
+
+    # High-SM wide-N default stays in choices for 9 <= max_rows <= 16.
+    for n in (1536, 2048, 4096):
+        q_wide = replace(query(), max_rows=12, in_features=2560, out_features=n)
+        default = TUNING.default_config(q_wide, pro6000)
+        assert default == GemvConfig(backend="tc", split_k=1)
+        assert default in {cfg for _, cfg in TUNING.choices(q_wide, pro6000)}
 
 
 def test_sm120_high_sm_dram_default_always_in_choices_on_edge_cases(monkeypatch):
