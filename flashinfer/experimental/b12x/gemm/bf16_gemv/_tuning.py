@@ -204,7 +204,7 @@ def default_config(query, device):
         and query.source_aligned
         and query.weight_contiguous
         and query.weight_aligned
-        and not (high_sm_dram and query.max_rows >= 5)
+        and not (high_sm_dram and query.max_rows >= 6)
     ):
         rows_per_tile = 2 if query.out_features == 32 else 4
     block_threads = 128
@@ -361,7 +361,7 @@ def _parameters(query, device):
     tc_prefers_over_simt = (
         high_sm_dram
         and _tc_eligible(query)
-        and 2 <= query.max_rows <= 32
+        and 6 <= query.max_rows <= 32
         and query.out_features <= 4096
         and n_blocks < sm_count // 2
         and any(sk > 1 for sk in tc_splits)
@@ -430,7 +430,7 @@ def _parameters(query, device):
                 and not (
                     choice["backend"] == "simt"
                     and high_sm_dram
-                    and 2 <= query.max_rows <= 32
+                    and 6 <= query.max_rows <= 32
                     and choice["rows_per_tile"] < min(query.max_rows, 8)
                 )
             ),
@@ -469,7 +469,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=22,
+    candidate_contract_version=23,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

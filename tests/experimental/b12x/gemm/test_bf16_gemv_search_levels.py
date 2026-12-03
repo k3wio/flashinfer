@@ -283,8 +283,9 @@ def test_sm120_110sm_dram_bound_decode_prefers_tc_over_simt():
             tc_selected = {cfg for cfg in selected if cfg.backend == "tc"}
             assert tc_selected
             assert all(n_blocks * cfg.split_k >= 96 for cfg in tc_selected)
-            # Multi-row decode (M=2..32) prunes SIMT to avoid hot-L2 rows_per_tile=1 re-reads.
-            if rows >= 2:
+            # Multi-row decode (M=6..32) prunes SIMT to avoid hot-L2 rows_per_tile=1 re-reads,
+            # while M=1..5 keeps SIMT eligible where it matches or beats split-K TC in-graph.
+            if rows >= 6:
                 assert not any(cfg.backend == "simt" for cfg in selected)
             else:
                 assert any(cfg.backend == "simt" for cfg in selected)
