@@ -1007,6 +1007,11 @@ def compile_fused_allreduce_combine_norm(
             available_sms=available_sms,
         )
         cs = _safe_gr_cluster_size(tokens, requested_cs, eff_sm_count, hidden=hidden)
+        if tokens * cs > eff_sm_count:
+            raise ValueError(
+                f"ClusterGrAllReduceCombineNorm requires tokens * cluster_size <= available SMs "
+                f"for deadlock-free co-residency, got {tokens} * {cs} > {eff_sm_count}"
+            )
         resolved_t = (
             cluster_allreduce_transport(tokens, world_size)
             if transport == "auto"
@@ -1014,6 +1019,11 @@ def compile_fused_allreduce_combine_norm(
         )
         while cs > 1 and (cs, resolved_t) not in compiled_by_spec:
             cs //= 2
+        if (cs, resolved_t) not in compiled_by_spec:
+            raise ValueError(
+                f"ClusterGrAllReduceCombineNorm has no compiled kernel for cluster_size={cs}, "
+                f"transport={resolved_t!r} (available={sorted(compiled_by_spec)})"
+            )
         raw = compiled_by_spec[(cs, resolved_t)]
         add_t = input_addend if has_addend else x
         nw_t = norm_weight if (emit_norm and norm_weight is not None) else state

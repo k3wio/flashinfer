@@ -232,6 +232,7 @@ class _GemvExecutionState:
     launcher: object
     tc_split_k: int = 1
     required_workspace: int = 0
+    config: object = None
 
     def run(self, x, weight, *, out=None, bias=None, workspace=None):
         from ._kernel import _validate
@@ -330,11 +331,31 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         )
 
     def memory(config, device):
+        from b12x.preparation import current_prepared_state
+
         TUNING.validate_config(query, config, device)
         if config.backend == "tc" and config.split_k > 1:
             from b12x._lib.scratch import scratch_buffer_spec
             from ._tensor_core import tc_gemv_auto_dsmem, tc_splitk_workspace_bytes
 
+            existing = current_prepared_state()
+            if (
+                existing is not None
+                and getattr(existing, "config", None) == config
+                and getattr(existing, "required_workspace", None) is not None
+            ):
+                total = int(existing.required_workspace)
+                if total == 0:
+                    return MemoryRequirements()
+                return MemoryRequirements(
+                    scratch=(
+                        scratch_buffer_spec(
+                            "bf16_gemv.tc_splitk",
+                            nbytes=total,
+                            device=torch.device("cuda", device.ordinal),
+                        ),
+                    ),
+                )
             if tc_gemv_auto_dsmem(
                 device.ordinal,
                 query.max_rows,
@@ -404,6 +425,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
                 programs["gemv"],
                 tc_split_k=tc_split_k,
                 required_workspace=required_workspace,
+                config=selection.config,
             ),
             programs,
         )

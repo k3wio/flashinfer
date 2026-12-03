@@ -447,6 +447,8 @@ def _parameters(query, device):
                 )
                 and not (
                     choice["backend"] == "torch"
+                    and sm_count is not None
+                    and sm_count >= 96
                     and _tc_eligible(query)
                     and query.max_rows <= 16
                     and query.out_features <= 4096
@@ -497,7 +499,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=25,
+    candidate_contract_version=26,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

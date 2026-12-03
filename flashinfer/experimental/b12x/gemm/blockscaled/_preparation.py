@@ -870,12 +870,26 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
     def memory(config, device):
         from b12x.preparation import current_plan, current_prepared_state
 
-        uses_dsmem = _uses_mxfp8_dsmem(config, device.ordinal)
-        needed = (
-            _activation_bytes(query, config)
-            if uses_dsmem
-            else _workspace_bytes(query, config, device.identity)
-        )
+        existing = current_prepared_state()
+        if (
+            existing is not None
+            and getattr(existing, "config", None) == config
+            and getattr(existing, "required_workspace", None) is not None
+        ):
+            needed = int(existing.required_workspace)
+            owned = int(getattr(existing, "owned_nbytes", 0))
+        else:
+            uses_dsmem = _uses_mxfp8_dsmem(config, device.ordinal)
+            needed = (
+                _activation_bytes(query, config)
+                if uses_dsmem
+                else _workspace_bytes(query, config, device.identity)
+            )
+            owned = (
+                (needed if query.workspace_form == "owned" else 0)
+                if uses_dsmem
+                else _owned_bytes(query, config, device.identity)
+            )
         scratch = (
             (
                 scratch_buffer_spec(
@@ -888,13 +902,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             else ()
         )
         persistent = []
-        owned = (
-            (needed if query.workspace_form == "owned" else 0)
-            if uses_dsmem
-            else _owned_bytes(query, config, device.identity)
-        )
         if owned:
-            existing = current_prepared_state()
             resident = 0 if existing is None else min(owned, existing.owned_nbytes)
             persistent.append(
                 PersistentMemory(("blockscaled.owned", current_plan()), owned, resident)

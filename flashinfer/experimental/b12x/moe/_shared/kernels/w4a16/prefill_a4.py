@@ -877,6 +877,12 @@ class A4PackedPrefillGemm:
         sfa_frag = Int32(self.a_stage_bytes) + ((row0 + (h << Int32(3))) << Int32(2))
         # Live 16-row blocks among this warp's (warp-uniform).
         warp_live = live_blocks - m_warp * Int32(self.mb_per_warp)
+        if cutlass.const_expr(self.fc1_half_slab):
+            # On the final 64-col FC1 half-slab (e.g. I=320 n_tile=2), odd slots
+            # (slot 1 gate / slot 3 up) fall past intermediate_size and have no
+            # staged CSF scale row group; skip their dead MMA tiles entirely.
+            if n_tile == Int32(self.n_tiles - 1) and ((slot & Int32(1)) != Int32(0)):
+                warp_live = Int32(0)
 
         for p in cutlass.range_constexpr(self.stages - 1):
             if Int32(p) < Int32(self.k_tiles):
@@ -1514,7 +1520,7 @@ def _compile_a4_kernels(
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        6,
+        7,
         int(terms),
         warps,
         swiglu_limit,
@@ -1582,7 +1588,7 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 6, key
+                    f"moe.w4a16.a4_prefill.{phase}", 7, key
                 ),
             )
         )
@@ -1651,13 +1657,15 @@ def compile_w4a16_a4_prefill(
             num_experts=num_experts,
         )
         max_smem = max(fc1_probe.shared_bytes, fc2_probe.shared_bytes)
+        # Account for SM120 1 KiB CTA SMEM allocation granularity + 1 KiB driver reservation.
+        smem_per_cta_aligned = ((int(max_smem) + 1023) // 1024) * 1024 + 1024
         resolved_min_blocks = (
             2
             if (
                 resolved_block_m == 64
                 and int(terms) == 1
                 and int(warps) == 8
-                and max_smem * 2 <= int(max_shared_mem)
+                and smem_per_cta_aligned * 2 <= int(max_shared_mem)
             )
             else 1
         )
