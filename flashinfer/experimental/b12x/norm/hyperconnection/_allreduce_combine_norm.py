@@ -243,6 +243,12 @@ class ClusterGrAllReduceCombineNorm:
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
         self.release_dependents = bool(release_dependents)
+        self.early_pdl = bool(
+            self.release_dependents
+            and self.cluster_size == 1
+            and self.transport == "oneshot"
+            and self.threads == self.packs_per_cta
+        )
 
     @cute.jit
     def __call__(
@@ -400,6 +406,13 @@ class ClusterGrAllReduceCombineNorm:
                     st_relaxed_sys_global_v4_u32(
                         dst_addr, self_enc0, self_enc1, self_enc2, self_enc3
                     )
+
+                if const_expr(self.early_pdl):
+                    # All threads are active (threads == packs_per_cta) and have pushed
+                    # PCIe TLPs; release consumer CTAs early so idle SMs prefetch static
+                    # weights during the 5-8 us PCIe Lamport RTT before griddepcontrol_wait.
+                    cute.arch.sync_threads()
+                    cute.arch.griddepcontrol_launch_dependents()
 
                 # Overlap 4-stream residual preload and injection scale computation while PCIe TLPs are in flight.
                 for s in cutlass.range_constexpr(4):
@@ -769,7 +782,7 @@ class ClusterGrAllReduceCombineNorm:
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
 
-        if const_expr(self.release_dependents):
+        if const_expr(self.release_dependents and not self.early_pdl):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -901,7 +914,7 @@ def compile_fused_allreduce_combine_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.hyperconnection.fused_allreduce_combine_norm", 1, key
+                    "norm.hyperconnection.fused_allreduce_combine_norm", 2, key
                 ),
             )
 

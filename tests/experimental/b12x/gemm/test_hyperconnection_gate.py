@@ -227,3 +227,28 @@ def test_compilation_does_not_copy_logit_workspace_capacity(implementation):
         assert len(kernels) == (1 if implementation == "fused" else 2), kernels
         if implementation == "fused":
             assert "projection_gate" in kernels[0]
+
+
+def test_strided_source_validation_and_nonfused_copy_on_cpu():
+    from b12x.gemm.hyperconnection_gate._preparation import State
+
+    q = gate.Query(max_rows=8, hidden_size=2560, streams=4, rank=320)
+    state = State(
+        query=q,
+        config=gate.Config(implementation="fused"),
+        device=torch.device("cpu"),
+        programs={},
+        emit_mxfp8=False,
+        fuse_scaled_silu=False,
+    )
+    projected = torch.randn((8, 336), dtype=torch.bfloat16)
+    strided = projected[:, :320]
+    assert not strided.is_contiguous() and strided.stride() == (336, 1)
+    state._validate_source(strided, 8)
+    out = torch.empty((8, 2560), dtype=torch.bfloat16)
+    copied = state._activate_nonfused_source(strided, out, 8)
+    assert copied.is_contiguous()
+    assert torch.equal(copied, strided)
+    bad = torch.randn((8, 328), dtype=torch.bfloat16)[:, :320]
+    with pytest.raises(ValueError, match="16-element aligned"):
+        state._validate_source(bad, 8)

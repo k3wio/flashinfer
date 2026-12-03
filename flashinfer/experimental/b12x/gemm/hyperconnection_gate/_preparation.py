@@ -157,28 +157,30 @@ class State:
             raise ValueError(
                 "hyperconnection gate requires aligned contiguous BF16 operands of the prepared shapes"
             )
-        if self.fuse_scaled_silu:
-            if source.stride(1) != 1 or (
-                rows > 1 and (source.stride(0) < q.rank or source.stride(0) % 16 != 0)
-            ):
-                raise ValueError(
-                    "hyperconnection gate with fuse_scaled_silu requires unit column stride "
-                    "and 16-element aligned disjoint row strides"
-                )
-        elif not source.is_contiguous():
+        if source.stride(1) != 1 or (
+            rows > 1 and (source.stride(0) < q.rank or source.stride(0) % 16 != 0)
+        ):
             raise ValueError(
-                "hyperconnection gate requires aligned contiguous BF16 operands of the prepared shapes"
+                "hyperconnection gate requires unit column stride "
+                "and 16-element aligned disjoint row strides"
             )
 
     def _activate_nonfused_source(
         self, source: torch.Tensor, out: torch.Tensor, rows: int
     ) -> torch.Tensor:
+        q = self.query
         if not self.fuse_scaled_silu:
-            return source
+            if source.is_contiguous():
+                return source
+            if q.hidden_size >= q.rank:
+                buf = out.view(-1)[: rows * q.rank].view(rows, q.rank)
+            else:
+                buf = self.activated_buf[:rows]
+            buf.copy_(source)
+            return buf
         import triton
         from ._kernel import scaled_silu_2d
 
-        q = self.query
         if q.hidden_size >= q.rank:
             activated = out.view(-1)[: rows * q.rank].view(rows, q.rank)
         else:
@@ -419,8 +421,7 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
 
     def memory_requirements(config, device):
         if (
-            fuse_scaled_silu
-            and config.implementation != "fused"
+            config.implementation != "fused"
             and query.hidden_size < query.rank
         ):
             nbytes = int(query.max_rows) * int(query.rank) * 2
@@ -457,8 +458,7 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
                 device=resolved_device,
             )
             if (
-                fuse_scaled_silu
-                and selection.config.implementation != "fused"
+                selection.config.implementation != "fused"
                 and query.hidden_size < query.rank
             )
             else None

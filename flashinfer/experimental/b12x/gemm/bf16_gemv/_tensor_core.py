@@ -24,10 +24,12 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
+from b12x._lib.utils import dsmem as _dsmem_utils
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
+    prefetch_global_l2,
     shared_ptr_to_u32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
@@ -190,6 +192,8 @@ class TensorCoreGemvKernel:
         split_k: int = 1,
         use_pdl: bool = False,
         use_dsmem: bool = False,
+        epilogue_scaled_silu_cols: int = 0,
+        epilogue_scaled_silu_scale: float = 0.25,
     ):
         if k <= 0 or k % TC_K_MULTIPLE:
             raise ValueError(
@@ -206,6 +210,8 @@ class TensorCoreGemvKernel:
         self.split_k = int(split_k)
         self.use_pdl = bool(use_pdl)
         self.use_dsmem = bool(use_dsmem)
+        self.epilogue_scaled_silu_cols = int(epilogue_scaled_silu_cols)
+        self.epilogue_scaled_silu_scale = float(epilogue_scaled_silu_scale)
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
@@ -272,6 +278,21 @@ class TensorCoreGemvKernel:
                 use_pdl=self.use_pdl,
             )
 
+    @cute.jit
+    def _epilogue_value(self, val: Float32, feature: Int32, result_dtype):
+        out_val = val.to(result_dtype)
+        if cutlass.const_expr(self.epilogue_scaled_silu_cols > 0):
+            if feature < Int32(self.epilogue_scaled_silu_cols):
+                bf = val.to(BFloat16)
+                scaled_bf = BFloat16(
+                    Float32(bf) * Float32(self.epilogue_scaled_silu_scale)
+                )
+                scaled = Float32(scaled_bf)
+                out_val = BFloat16(
+                    scaled / (Float32(1.0) + cute.math.exp(-scaled, fastmath=True))
+                )
+        return out_val
+
     @cute.kernel
     def kernel(
         self,
@@ -304,26 +325,67 @@ class TensorCoreGemvKernel:
                 acc[mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
+        # When SM120 consumer PDL is active, static weights have zero dependency on
+        # the producer kernel: hoist step-0 weight loads into registers and prefetch
+        # all remaining weight cache lines into L2 BEFORE griddepcontrol_wait(),
+        # overlapping DRAM weight fetches with the producer's PCIe RTT / norm tail.
         if cutlass.const_expr(self.use_pdl):
+            chunk0 = split_chunk_base + warp * self.chunks_per_warp
+            if cutlass.const_expr(self.chunk_k == 64):
+                off0 = Int64(chunk0 * 128 + quad * 32)
+                pa0 = weight_base + Int64(row_a) * weight_stride * 2 + off0
+                pb0 = weight_base + Int64(row_b) * weight_stride * 2 + off0
+                p_wa0, p_wa1, p_wa2, p_wa3 = ld_global_nc_v4_u32(pa0)
+                p_wa4, p_wa5, p_wa6, p_wa7 = ld_global_nc_v4_u32(pa0 + Int64(16))
+                p_wb0, p_wb1, p_wb2, p_wb3 = ld_global_nc_v4_u32(pb0)
+                p_wb4, p_wb5, p_wb6, p_wb7 = ld_global_nc_v4_u32(pb0 + Int64(16))
+                p_wa = (p_wa0, p_wa1, p_wa2, p_wa3, p_wa4, p_wa5, p_wa6, p_wa7)
+                p_wb = (p_wb0, p_wb1, p_wb2, p_wb3, p_wb4, p_wb5, p_wb6, p_wb7)
+                if quad == Int32(0):
+                    for step in cutlass.range_constexpr(1, self.chunks_per_warp):
+                        p_chunk = split_chunk_base + warp * self.chunks_per_warp + step
+                        p_off = Int64(p_chunk * 128)
+                        prefetch_global_l2(
+                            weight_base + Int64(row_a) * weight_stride * 2 + p_off
+                        )
+                        prefetch_global_l2(
+                            weight_base + Int64(row_b) * weight_stride * 2 + p_off
+                        )
+            else:
+                off0 = Int64(chunk0 * 64 + quad * 16)
+                pa0 = weight_base + Int64(row_a) * weight_stride * 2 + off0
+                pb0 = weight_base + Int64(row_b) * weight_stride * 2 + off0
+                p_wa0, p_wa1, p_wa2, p_wa3 = ld_global_nc_v4_u32(pa0)
+                p_wb0, p_wb1, p_wb2, p_wb3 = ld_global_nc_v4_u32(pb0)
+                p_wa = (p_wa0, p_wa1, p_wa2, p_wa3)
+                p_wb = (p_wb0, p_wb1, p_wb2, p_wb3)
+                if (quad & Int32(1)) == Int32(0):
+                    for step in cutlass.range_constexpr(1, self.chunks_per_warp):
+                        p_chunk = split_chunk_base + warp * self.chunks_per_warp + step
+                        p_off = Int64(p_chunk * 64 + quad * 16)
+                        prefetch_global_l2(
+                            weight_base + Int64(row_a) * weight_stride * 2 + p_off
+                        )
+                        prefetch_global_l2(
+                            weight_base + Int64(row_b) * weight_stride * 2 + p_off
+                        )
             cute.arch.griddepcontrol_wait()
         for step in cutlass.range_constexpr(self.chunks_per_warp):
             chunk = split_chunk_base + warp * self.chunks_per_warp + step
             if cutlass.const_expr(self.chunk_k == 64):
                 offset = Int64(chunk * 128 + quad * 32)
-                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(self.use_pdl):
-                    wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
-                    wa4, wa5, wa6, wa7 = ld_global_v4_u32(pa + Int64(16))
-                    wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
-                    wb4, wb5, wb6, wb7 = ld_global_v4_u32(pb + Int64(16))
+                if cutlass.const_expr(self.use_pdl and step == 0):
+                    wa = p_wa
+                    wb = p_wb
                 else:
+                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
                     wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
                     wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
                     wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
                     wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
-                wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
-                wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                    wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                    wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                     px = x_base + Int64(token) * x_stride * 2 + offset
@@ -351,16 +413,16 @@ class TensorCoreGemvKernel:
                     acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
             else:
                 offset = Int64(chunk * 64 + quad * 16)
-                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(self.use_pdl):
-                    wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
-                    wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
+                if cutlass.const_expr(self.use_pdl and step == 0):
+                    wa = p_wa
+                    wb = p_wb
                 else:
+                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
                     wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
                     wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                wa = (wa0, wa1, wa2, wa3)
-                wb = (wb0, wb1, wb2, wb3)
+                    wa = (wa0, wa1, wa2, wa3)
+                    wb = (wb0, wb1, wb2, wb3)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                     px = x_base + Int64(token) * x_stride * 2 + offset
@@ -417,7 +479,7 @@ class TensorCoreGemvKernel:
                         row = Int32(mt * 8) + quad * 2 + (e % 2)
                         if feature < self.n and row < rows:
                             output[Int64(row) * output_stride + Int64(feature)] = (
-                                total.to(result_dtype)
+                                self._epilogue_value(total, feature, result_dtype)
                             )
         elif cutlass.const_expr(self.use_dsmem):
             # SM120 hardware DSMEM cluster reduction across cluster=(1, split_k, 1):
@@ -482,21 +544,21 @@ class TensorCoreGemvKernel:
                         r1 = r0 + 1
                         if f_lo < self.n:
                             if r0 < rows:
-                                output[Int64(r0) * output_stride + Int64(f_lo)] = s0.to(
-                                    result_dtype
+                                output[Int64(r0) * output_stride + Int64(f_lo)] = (
+                                    self._epilogue_value(s0, f_lo, result_dtype)
                                 )
                             if r1 < rows:
-                                output[Int64(r1) * output_stride + Int64(f_lo)] = s1.to(
-                                    result_dtype
+                                output[Int64(r1) * output_stride + Int64(f_lo)] = (
+                                    self._epilogue_value(s1, f_lo, result_dtype)
                                 )
                         if f_hi < self.n:
                             if r0 < rows:
-                                output[Int64(r0) * output_stride + Int64(f_hi)] = s2.to(
-                                    result_dtype
+                                output[Int64(r0) * output_stride + Int64(f_hi)] = (
+                                    self._epilogue_value(s2, f_hi, result_dtype)
                                 )
                             if r1 < rows:
-                                output[Int64(r1) * output_stride + Int64(f_hi)] = s3.to(
-                                    result_dtype
+                                output[Int64(r1) * output_stride + Int64(f_hi)] = (
+                                    self._epilogue_value(s3, f_hi, result_dtype)
                                 )
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
@@ -570,21 +632,21 @@ class TensorCoreGemvKernel:
                         r1 = r0 + 1
                         if f_lo < self.n:
                             if r0 < rows:
-                                output[Int64(r0) * output_stride + Int64(f_lo)] = s0.to(
-                                    result_dtype
+                                output[Int64(r0) * output_stride + Int64(f_lo)] = (
+                                    self._epilogue_value(s0, f_lo, result_dtype)
                                 )
                             if r1 < rows:
-                                output[Int64(r1) * output_stride + Int64(f_lo)] = s1.to(
-                                    result_dtype
+                                output[Int64(r1) * output_stride + Int64(f_lo)] = (
+                                    self._epilogue_value(s1, f_lo, result_dtype)
                                 )
                         if f_hi < self.n:
                             if r0 < rows:
-                                output[Int64(r0) * output_stride + Int64(f_hi)] = s2.to(
-                                    result_dtype
+                                output[Int64(r0) * output_stride + Int64(f_hi)] = (
+                                    self._epilogue_value(s2, f_hi, result_dtype)
                                 )
                             if r1 < rows:
-                                output[Int64(r1) * output_stride + Int64(f_hi)] = s3.to(
-                                    result_dtype
+                                output[Int64(r1) * output_stride + Int64(f_hi)] = (
+                                    self._epilogue_value(s3, f_hi, result_dtype)
                                 )
                 cute.arch.sync_threads()
                 if Int32(thread) == 0:
@@ -601,6 +663,8 @@ def _compile_tc_projection_cached(
     output_dtype: str,
     use_pdl: bool,
     use_dsmem: bool,
+    epilogue_scaled_silu_cols: int = 0,
+    epilogue_scaled_silu_scale: float = 0.25,
 ):
     """Compile one TensorCoreGemvKernel for up to 32 rows and optional split-K."""
     y_type = getattr(torch, output_dtype)
@@ -608,6 +672,8 @@ def _compile_tc_projection_cached(
     max_m_tiles = (int(max_rows) + 7) // 8
     use_pdl = bool(use_pdl)
     use_dsmem = bool(use_dsmem)
+    epilogue_scaled_silu_cols = int(epilogue_scaled_silu_cols)
+    epilogue_scaled_silu_scale = float(epilogue_scaled_silu_scale)
     kernel = TensorCoreGemvKernel(
         n,
         k,
@@ -615,8 +681,20 @@ def _compile_tc_projection_cached(
         split_k=split_k,
         use_pdl=use_pdl,
         use_dsmem=use_dsmem,
+        epilogue_scaled_silu_cols=epilogue_scaled_silu_cols,
+        epilogue_scaled_silu_scale=epilogue_scaled_silu_scale,
     )
-    key = (max_m_tiles, int(split_k), int(n), int(k), output_dtype, use_pdl, use_dsmem)
+    key = (
+        max_m_tiles,
+        int(split_k),
+        int(n),
+        int(k),
+        output_dtype,
+        use_pdl,
+        use_dsmem,
+        epilogue_scaled_silu_cols,
+        epilogue_scaled_silu_scale if epilogue_scaled_silu_cols > 0 else 0.0,
+    )
     fake_x = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_w = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_y = make_ptr(ct_y, 16, cute.AddressSpace.gmem, assumed_align=y_type.itemsize)
@@ -636,7 +714,7 @@ def _compile_tc_projection_cached(
             Int64(n),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.tc_multirow", 5, key
+                "gemm.bf16_projection.tc_multirow", 6, key
             ),
         )
 
@@ -742,6 +820,7 @@ def tc_gemv_auto_dsmem(
     warps = _tc_warps(k, split_k)
     max_m_tiles = (int(max_rows) + 7) // 8
     n_blocks = (int(n) + 15) // 16
+    sm = _dsmem_utils.get_sm_version(ordinal)
     return sm120_dsmem_auto_enabled(
         ordinal,
         n_blocks=n_blocks,
@@ -750,8 +829,9 @@ def tc_gemv_auto_dsmem(
         max_rows=max_rows,
         n_tiles=1,
         estimated_regs_per_thread=44 + 10 * max_m_tiles,
-        max_rows_for_split4=8,
+        max_rows_for_split4=8 if sm == 121 else 32,
         env_var="B12X_TC_GEMV_DSMEM_SPLIT",
+        default=True,
     )
 
 
@@ -765,6 +845,8 @@ def compile_tc_projection(
     *,
     use_pdl: bool | None = None,
     use_dsmem: bool | None = None,
+    epilogue_scaled_silu_cols: int = 0,
+    epilogue_scaled_silu_scale: float = 0.25,
 ):
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
@@ -782,8 +864,21 @@ def compile_tc_projection(
             raise ValueError(
                 f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
             )
+    epilogue_args = (
+        (epilogue_scaled_silu_cols, epilogue_scaled_silu_scale)
+        if epilogue_scaled_silu_cols > 0
+        else ()
+    )
     launcher = _compile_tc_projection_cached(
-        ordinal, max_rows, split_k, n, k, output_dtype, resolved_pdl, resolved_dsmem
+        ordinal,
+        max_rows,
+        split_k,
+        n,
+        k,
+        output_dtype,
+        resolved_pdl,
+        resolved_dsmem,
+        *epilogue_args,
     )
     if resolved_dsmem:
         warps = _tc_warps(k, split_k)
@@ -800,7 +895,15 @@ def compile_tc_projection(
         ):
             if auto_dsmem:
                 return _compile_tc_projection_cached(
-                    ordinal, max_rows, split_k, n, k, output_dtype, resolved_pdl, False
+                    ordinal,
+                    max_rows,
+                    split_k,
+                    n,
+                    k,
+                    output_dtype,
+                    resolved_pdl,
+                    False,
+                    *epilogue_args,
                 )
             raise RuntimeError(
                 f"Compiled TensorCoreGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"

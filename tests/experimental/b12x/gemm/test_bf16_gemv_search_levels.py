@@ -279,10 +279,15 @@ def test_sm120_110sm_dram_bound_decode_prefers_tc_over_simt():
                 assert n_blocks * default.split_k >= 96
             else:
                 assert default.backend == "torch"
-            # All TC candidates on 110-SM DRAM-bound shapes must satisfy the 96-CTA floor.
+            # All TC candidates on 110-SM DRAM-bound shapes must satisfy the 96-CTA floor,
+            # except DSMEM-eligible sk in (2, 4) with >= 80 CTAs (e.g. N=336 sk=4 -> 84 CTAs).
             tc_selected = {cfg for cfg in selected if cfg.backend == "tc"}
             assert tc_selected
-            assert all(n_blocks * cfg.split_k >= 96 for cfg in tc_selected)
+            assert all(
+                n_blocks * cfg.split_k >= 96
+                or (cfg.split_k in (2, 4) and n_blocks * cfg.split_k >= 80)
+                for cfg in tc_selected
+            )
             # Multi-row decode (M=6..32) prunes SIMT to avoid hot-L2 rows_per_tile=1 re-reads,
             # while M=1..5 keeps SIMT eligible where it matches or beats split-K TC in-graph.
             if rows >= 6:
@@ -341,3 +346,68 @@ def test_sm120_high_sm_dram_default_always_in_choices_on_edge_cases(monkeypatch)
             selected = {cfg for _, cfg in TUNING.choices(q, dev)}
             assert default.backend == "tc"
             assert default in selected
+
+
+def test_consumer_pdl_and_epilogue_scaled_silu_validation_and_gating():
+    pro5000 = DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell")
+    q = replace(
+        query(),
+        max_rows=8,
+        in_features=10240,
+        out_features=336,
+        consumer_pdl=True,
+        epilogue_scaled_silu_cols=320,
+        epilogue_scaled_silu_scale=0.25,
+    )
+    TUNING.validate_query(q, pro5000)
+    backends = {cfg.backend for _, cfg in TUNING.choices(replace(q, autotune_effort="audit"), pro5000)}
+    assert "tc" in backends
+    assert "simt" in backends
+    assert "torch" in backends
+    assert "mma" not in backends
+    assert "prefill" not in backends
+    # DSMEM-eligible sk=4 (84 CTAs on 110 SMs) must be present in default choices.
+    default_tc_sks = {
+        cfg.split_k for _, cfg in TUNING.choices(q, pro5000) if cfg.backend == "tc"
+    }
+    assert 4 in default_tc_sks
+
+    with pytest.raises(TypeError, match="consumer_pdl"):
+        TUNING.validate_query(replace(q, consumer_pdl=1), pro5000)
+    with pytest.raises(ValueError, match="epilogue_scaled_silu_cols"):
+        TUNING.validate_query(replace(q, epilogue_scaled_silu_cols=-1), pro5000)
+    with pytest.raises(ValueError, match="epilogue_scaled_silu_cols"):
+        TUNING.validate_query(replace(q, epilogue_scaled_silu_cols=337), pro5000)
+    with pytest.raises(ValueError, match="epilogue_scaled_silu_scale"):
+        TUNING.validate_query(replace(q, epilogue_scaled_silu_scale=0.0), pro5000)
+    with pytest.raises(ValueError, match="bfloat16 output"):
+        TUNING.validate_query(replace(q, output_dtype="float32"), pro5000)
+    with pytest.raises(ValueError, match="does not support bias"):
+        TUNING.validate_query(replace(q, bias_dtype="bfloat16"), pro5000)
+
+    # mixed_vector is excluded when epilogue_scaled_silu_cols > 0.
+    q_mixed = replace(q, weight_dtype="float32")
+    mixed_backends = {
+        cfg.backend
+        for _, cfg in TUNING.choices(replace(q_mixed, autotune_effort="audit"), pro5000)
+    }
+    assert "mixed_vector" not in mixed_backends
+    with pytest.raises(ValueError, match="mixed vector"):
+        TUNING.validate_config(q_mixed, GemvConfig(backend="mixed_vector"), pro5000)
+
+
+def test_bf16_gemv_pdl_context_key_respects_query_default_and_env_override(monkeypatch):
+    from b12x._lib.utils import pdl as pdl_utils
+    from b12x.gemm.bf16_gemv import _preparation as gemv_prep
+
+    monkeypatch.setattr(pdl_utils, "get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr(gemv_prep, "sm120_dsmem_context_key", lambda *_a, **_k: True)
+    monkeypatch.delenv("B12X_BF16_GEMV_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+
+    assert gemv_prep._bf16_gemv_pdl_key({"consumer_pdl": False}, {}, 0)[0] is False
+    assert gemv_prep._bf16_gemv_pdl_key({"consumer_pdl": True}, {}, 0)[0] is True
+    monkeypatch.setenv("B12X_BF16_GEMV_PDL", "0")
+    assert gemv_prep._bf16_gemv_pdl_key({"consumer_pdl": True}, {}, 0)[0] is False
+    monkeypatch.setenv("B12X_BF16_GEMV_PDL", "1")
+    assert gemv_prep._bf16_gemv_pdl_key({"consumer_pdl": False}, {}, 0)[0] is True

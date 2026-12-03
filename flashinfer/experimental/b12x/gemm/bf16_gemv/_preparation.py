@@ -20,7 +20,17 @@ def _is_aligned(tensor):
     return tensor.data_ptr() % 16 == 0
 
 
-def query_from_call(x, weight, *, bias=None, out=None, output_dtype=None):
+def query_from_call(
+    x,
+    weight,
+    *,
+    bias=None,
+    out=None,
+    output_dtype=None,
+    consumer_pdl: bool = False,
+    epilogue_scaled_silu_cols: int = 0,
+    epilogue_scaled_silu_scale: float = 0.25,
+):
     """Capture geometry, numerical types and layout eligibility without GPU work."""
     if x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]:
         raise ValueError("projection requires source[M,K] and weight[N,K]")
@@ -45,16 +55,24 @@ def query_from_call(x, weight, *, bias=None, out=None, output_dtype=None):
         output_contiguous=out is None or out.is_contiguous(),
         output_aligned=out is None or _is_aligned(out),
         bias_dtype=None if bias is None else str(bias.dtype).removeprefix("torch."),
+        consumer_pdl=consumer_pdl,
+        epilogue_scaled_silu_cols=epilogue_scaled_silu_cols,
+        epilogue_scaled_silu_scale=epilogue_scaled_silu_scale,
     )
     TUNING.validate_query(query, None)
     return query
 
 
 def _bf16_gemv_pdl_key(query_payload, config_payload, ordinal):
-    del query_payload, config_payload
+    del config_payload
+    default_pdl = bool(query_payload.get("consumer_pdl", False))
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL"),
-        sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_BF16_GEMV_PDL", default=default_pdl
+        ),
+        sm120_dsmem_context_key(
+            ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT", default=True
+        ),
     )
 
 
@@ -65,7 +83,12 @@ def compile_gemv(query_payload, config_payload, ordinal):
     config = GemvConfig(**dict(config_payload))
     TUNING.validate_query(query, None)
     TUNING.validate_config(query, config, None)
+    use_pdl = sm120_consumer_pdl_enabled(
+        ordinal, env_var="B12X_BF16_GEMV_PDL", default=query.consumer_pdl
+    )
     if config.backend == "torch":
+        if query.epilogue_scaled_silu_cols > 0:
+            return {"epilogue": _compile_torch_scaled_silu_epilogue(ordinal, query)}
         return {}
     if config.backend == "prefill":
         from ._prefill import compile_prefill
@@ -88,6 +111,9 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.out_features,
             query.in_features,
             query.output_dtype,
+            use_pdl=use_pdl,
+            epilogue_scaled_silu_cols=query.epilogue_scaled_silu_cols,
+            epilogue_scaled_silu_scale=query.epilogue_scaled_silu_scale,
         )
     else:
         from ._kernel import compile_projection
@@ -103,8 +129,81 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.output_dtype,
             query.bias_dtype,
             config.block_threads,
+            use_pdl=use_pdl,
+            epilogue_scaled_silu_cols=query.epilogue_scaled_silu_cols,
+            epilogue_scaled_silu_scale=query.epilogue_scaled_silu_scale,
         )
     return {"gemv": launcher}
+
+
+def _get_scaled_silu_cols_inplace_kernel():
+    global _SCALED_SILU_COLS_INPLACE
+    if _SCALED_SILU_COLS_INPLACE is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit(do_not_specialize=["rows", "out_stride"])
+        def _scaled_silu_cols_inplace(
+            out_ptr,
+            rows,
+            out_stride,
+            COLS: tl.constexpr,
+            SCALE: tl.constexpr,
+            BLOCK: tl.constexpr,
+        ):
+            pid = tl.program_id(0).to(tl.int64)
+            offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+            total = tl.cast(rows, tl.int64) * COLS
+            mask = offs < total
+            r = offs // COLS
+            c = offs % COLS
+            ptr = out_ptr + r * tl.cast(out_stride, tl.int64) + c
+            val = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+            scaled = (val * SCALE).to(tl.bfloat16).to(tl.float32)
+            activated = (scaled * tl.sigmoid(scaled)).to(tl.bfloat16)
+            tl.store(ptr, activated, mask=mask)
+
+        _SCALED_SILU_COLS_INPLACE = _scaled_silu_cols_inplace
+    return _SCALED_SILU_COLS_INPLACE
+
+
+_SCALED_SILU_COLS_INPLACE = None
+
+
+def _compile_torch_scaled_silu_epilogue(ordinal: int, query: GemvQuery):
+    import triton
+
+    kernel = _get_scaled_silu_cols_inplace_kernel()
+    cols = int(query.epilogue_scaled_silu_cols)
+    scale = float(query.epilogue_scaled_silu_scale)
+    block = 256
+    with torch.cuda.device(ordinal):
+        compiled = kernel.warmup(
+            torch.bfloat16,
+            query.max_rows,
+            query.out_features,
+            COLS=cols,
+            SCALE=scale,
+            BLOCK=block,
+            num_warps=4,
+            grid=(triton.cdiv(query.max_rows * cols, block),),
+        )
+
+    def _run_torch_with_epilogue(x, weight, out, bias):
+        _torch_projection(x, weight, out, bias)
+        rows = int(x.shape[0])
+        if rows:
+            kernel[(triton.cdiv(rows * cols, block),)](
+                out,
+                rows,
+                out.stride(0),
+                COLS=cols,
+                SCALE=scale,
+                BLOCK=block,
+                num_warps=4,
+            )
+
+    return attach_programs(_run_torch_with_epilogue, compiled)
 
 
 def _torch_projection(x, weight, out, bias):
@@ -219,7 +318,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
     compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))
 
     def compile_jobs(config, device):
-        if config.backend == "torch":
+        if config.backend == "torch" and query.epilogue_scaled_silu_cols == 0:
             return ()
         return (
             CompileJob.create(
@@ -260,6 +359,21 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
 
     def materialize(selection, device):
         if selection.config.backend == "torch":
+            if query.epilogue_scaled_silu_cols > 0:
+                programs = compile_gemv(
+                    compile_query,
+                    TUNING.encode_config(selection.config),
+                    device.ordinal,
+                )
+                load_programs(programs)
+                return attach_programs(
+                    _GemvExecutionState(
+                        query,
+                        torch.device("cuda", device.ordinal),
+                        programs["epilogue"],
+                    ),
+                    programs,
+                )
             return _GemvExecutionState(
                 query, torch.device("cuda", device.ordinal), _torch_projection
             )

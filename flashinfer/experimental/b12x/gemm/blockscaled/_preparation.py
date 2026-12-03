@@ -126,7 +126,9 @@ def _packed_pdl_key(
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL"),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL"),
-        sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+        sm120_dsmem_context_key(
+            ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT", default=True
+        ),
     )
 
 

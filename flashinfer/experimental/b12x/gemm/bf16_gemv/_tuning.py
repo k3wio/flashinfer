@@ -1,6 +1,7 @@
 """Startup selection for unquantized BF16 and FP32 projections."""
 
 from dataclasses import asdict, dataclass, field, fields
+import math
 
 from b12x.preparation import (
     FrozenMapping,
@@ -30,11 +31,17 @@ class GemvQuery:
     output_contiguous: bool = True
     output_aligned: bool = True
     bias_dtype: str | None = None
+    consumer_pdl: bool = False
+    epilogue_scaled_silu_cols: int = 0
+    epilogue_scaled_silu_scale: float = 0.25
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
         object.__setattr__(
             self, "autotune_effort", AutotuneEffort(self.autotune_effort).value
+        )
+        object.__setattr__(
+            self, "epilogue_scaled_silu_scale", float(self.epilogue_scaled_silu_scale)
         )
 
 
@@ -86,13 +93,35 @@ def validate_query(query):
         "weight_aligned",
         "output_contiguous",
         "output_aligned",
+        "consumer_pdl",
     ):
         if type(getattr(query, name)) is not bool:
             raise TypeError(f"projection {name} must be a boolean")
+    if (
+        type(query.epilogue_scaled_silu_cols) is not int
+        or not 0 <= query.epilogue_scaled_silu_cols <= query.out_features
+    ):
+        raise ValueError(
+            "epilogue_scaled_silu_cols must be an integer in [0, out_features]"
+        )
+    if (
+        isinstance(query.epilogue_scaled_silu_scale, bool)
+        or not math.isfinite(query.epilogue_scaled_silu_scale)
+        or query.epilogue_scaled_silu_scale <= 0.0
+    ):
+        raise ValueError("epilogue_scaled_silu_scale must be a positive finite float")
+    if query.epilogue_scaled_silu_cols > 0:
+        if query.output_dtype != "bfloat16":
+            raise ValueError("epilogue_scaled_silu requires bfloat16 output")
+        if query.bias_dtype is not None:
+            raise ValueError("epilogue_scaled_silu does not support bias")
 
 
 def _mma_eligible(query):
-    return query.source_dtype == query.weight_dtype == "bfloat16"
+    return (
+        query.source_dtype == query.weight_dtype == "bfloat16"
+        and query.epilogue_scaled_silu_cols == 0
+    )
 
 
 def _mma_preferred(query):
@@ -133,6 +162,7 @@ def _torch_eligible(query):
 def _prefill_eligible(query):
     return (
         query.bias_dtype is None
+        and query.epilogue_scaled_silu_cols == 0
         and query.source_dtype == query.weight_dtype == "bfloat16"
         and query.in_features % 64 == 0
         and query.source_contiguous
@@ -260,11 +290,12 @@ def validate_config(query, config, device):
     if config.backend != "prefill" and config.prefill_tile is not None:
         raise ValueError("prefill_tile only configures prefill projection")
     if config.backend in ("simt", "mixed_vector"):
-        if config.backend == "mixed_vector" and not (
-            query.source_dtype == "bfloat16" and query.weight_dtype == "float32"
+        if config.backend == "mixed_vector" and (
+            not (query.source_dtype == "bfloat16" and query.weight_dtype == "float32")
+            or query.epilogue_scaled_silu_cols > 0
         ):
             raise ValueError(
-                "mixed vector projection requires BF16 source and FP32 weights"
+                "mixed vector projection requires BF16 source, FP32 weights, and no epilogue_scaled_silu"
             )
         if type(config.rows_per_tile) is not int or config.rows_per_tile not in (
             1,
@@ -316,7 +347,11 @@ def validate_config(query, config, device):
 
 def _parameters(query, device):
     backends = ["simt"]
-    if query.source_dtype == "bfloat16" and query.weight_dtype == "float32":
+    if (
+        query.source_dtype == "bfloat16"
+        and query.weight_dtype == "float32"
+        and query.epilogue_scaled_silu_cols == 0
+    ):
         backends.append("mixed_vector")
     if _mma_eligible(query):
         backends.append("mma")
@@ -422,6 +457,10 @@ def _parameters(query, device):
                     choice["backend"] == "tc"
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
+                    and not (
+                        choice["split_k"] in (2, 4)
+                        and n_blocks * choice["split_k"] >= 80
+                    )
                 )
                 and not (
                     choice["backend"] == "simt"
@@ -441,7 +480,7 @@ def _parameters(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.bf16_gemv",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=25,
     query_fields=frozenset(field.name for field in fields(GemvQuery)),
     config_fields=frozenset(field.name for field in fields(GemvConfig)),
@@ -469,7 +508,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=23,
+    candidate_contract_version=24,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

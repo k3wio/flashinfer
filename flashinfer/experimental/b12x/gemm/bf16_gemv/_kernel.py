@@ -30,6 +30,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32,
     ld_global_v2_u32,
     ld_global_v4_u32,
+    prefetch_global_l2,
     shared_ptr_to_u32,
     st_shared_v4_u32,
     u32_as_f32,
@@ -97,11 +98,15 @@ class SmallNGemvKernel:
         rows_per_tile: int = SMALL_M_MAX,
         block_threads: int = _THREADS,
         use_pdl: bool = False,
+        epilogue_scaled_silu_cols: int = 0,
+        epilogue_scaled_silu_scale: float = 0.25,
     ):
         self.n, self.k = int(n), int(k)
         self.bf16_operands = bool(bf16_operands)
         self.has_bias = bool(has_bias)
         self.use_pdl = bool(use_pdl)
+        self.epilogue_scaled_silu_cols = int(epilogue_scaled_silu_cols)
+        self.epilogue_scaled_silu_scale = float(epilogue_scaled_silu_scale)
         if rows_per_tile not in (1, 2, 4, 8):
             raise ValueError("SIMT projection supports 1, 2, 4, or 8 rows per tile")
         self.rows_per_tile = int(rows_per_tile)
@@ -180,6 +185,32 @@ class SmallNGemvKernel:
         for r in cutlass.range_constexpr(self.rows_per_tile):
             acc[r] = Float32(0.0)
         if cutlass.const_expr(self.use_pdl):
+            # Static weights have no dependency on the producer kernel: prefetch all
+            # weight cache lines for this column into L2 BEFORE griddepcontrol_wait()
+            # so DRAM weight fetches overlap with the producer's PCIe RTT / norm tail.
+            if cutlass.const_expr(self.bf16_operands and self.k % 8 == 0):
+                if vector_loads != Int32(0):
+                    w_col_addr = get_ptr_as_int64(weight, w_base)
+                    if (w_col_addr & Int64(31)) == Int64(0):
+                        if (tid & Int32(3)) == Int32(0):
+                            p_idx = tid
+                            while p_idx < Int32(self.k // 16):
+                                prefetch_global_l2(
+                                    get_ptr_as_int64(
+                                        weight, w_base + Int64(p_idx) * Int64(16)
+                                    )
+                                )
+                                p_idx += Int32(self.block_threads)
+                    else:
+                        if (tid & Int32(7)) == Int32(0):
+                            p_idx = tid
+                            while p_idx < Int32(self.k // 8):
+                                prefetch_global_l2(
+                                    get_ptr_as_int64(
+                                        weight, w_base + Int64(p_idx) * Int64(8)
+                                    )
+                                )
+                                p_idx += Int32(self.block_threads)
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.bf16_operands and self.k % 8 == 0):
             if vector_loads != Int32(0):
@@ -189,14 +220,9 @@ class SmallNGemvKernel:
                     while index < Int32(self.k // 16):
                         offset = Int64(index) * Int64(16)
                         w_addr = get_ptr_as_int64(weight, w_base + offset)
-                        if cutlass.const_expr(self.use_pdl):
-                            w0, w1, w2, w3, w4, w5, w6, w7 = ld_global_evict_v8_u32(
-                                w_addr
-                            )
-                        else:
-                            w0, w1, w2, w3, w4, w5, w6, w7 = ld_global_nc_evict_v8_u32(
-                                w_addr
-                            )
+                        w0, w1, w2, w3, w4, w5, w6, w7 = ld_global_nc_evict_v8_u32(
+                            w_addr
+                        )
                         for r in cutlass.range_constexpr(self.rows_per_tile):
                             row = first_row + Int64(r)
                             if row < Int64(rows):
@@ -317,9 +343,29 @@ class SmallNGemvKernel:
                     if lane == 0:
                         if cutlass.const_expr(self.has_bias):
                             total += Float32(bias[Int32(column)])
-                        output[row * output_stride + Int64(column)] = total.to(
-                            output.element_type
-                        )
+                        if cutlass.const_expr(self.epilogue_scaled_silu_cols > 0):
+                            if Int32(column) < Int32(self.epilogue_scaled_silu_cols):
+                                bf = total.to(BFloat16)
+                                scaled_bf = BFloat16(
+                                    Float32(bf)
+                                    * Float32(self.epilogue_scaled_silu_scale)
+                                )
+                                scaled = Float32(scaled_bf)
+                                output[row * output_stride + Int64(column)] = BFloat16(
+                                    scaled
+                                    / (
+                                        Float32(1.0)
+                                        + cute.math.exp(-scaled, fastmath=True)
+                                    )
+                                )
+                            else:
+                                output[row * output_stride + Int64(column)] = total.to(
+                                    output.element_type
+                                )
+                        else:
+                            output[row * output_stride + Int64(column)] = total.to(
+                                output.element_type
+                            )
 
     @cute.jit
     def scalar_dot(
@@ -780,6 +826,8 @@ def _compile_projection_cached(
     bias_dtype: str | None,
     block_threads: int,
     use_pdl: bool,
+    epilogue_scaled_silu_cols: int = 0,
+    epilogue_scaled_silu_scale: float = 0.25,
 ):
     """Compile one selected concrete kernel from immutable operand metadata."""
     x_type, w_type, y_type = (
@@ -791,11 +839,23 @@ def _compile_projection_cached(
         )
     )
     use_pdl = bool(use_pdl)
+    epilogue_scaled_silu_cols = int(epilogue_scaled_silu_cols)
+    epilogue_scaled_silu_scale = float(epilogue_scaled_silu_scale)
     if backend not in ("simt", "mixed_vector", "mma", "tc"):
         raise ValueError(f"unsupported native projection algorithm {backend!r}")
     if backend in ("simt", "mixed_vector"):
+        if backend == "mixed_vector" and epilogue_scaled_silu_cols > 0:
+            raise ValueError("epilogue_scaled_silu is not supported for mixed_vector")
         kernel_type = (
             MixedVectorGemvKernel if backend == "mixed_vector" else SmallNGemvKernel
+        )
+        kwargs = (
+            {
+                "epilogue_scaled_silu_cols": epilogue_scaled_silu_cols,
+                "epilogue_scaled_silu_scale": epilogue_scaled_silu_scale,
+            }
+            if backend == "simt"
+            else {}
         )
         kernel = kernel_type(
             n,
@@ -805,12 +865,25 @@ def _compile_projection_cached(
             rows_per_tile,
             block_threads,
             use_pdl=use_pdl,
+            **kwargs,
         )
     elif backend == "tc":
         from ._tensor_core import compile_tc_projection
 
-        return compile_tc_projection(ordinal, 8, 1, n, k, output_dtype, use_pdl=use_pdl)
+        return compile_tc_projection(
+            ordinal,
+            8,
+            1,
+            n,
+            k,
+            output_dtype,
+            use_pdl=use_pdl,
+            epilogue_scaled_silu_cols=epilogue_scaled_silu_cols,
+            epilogue_scaled_silu_scale=epilogue_scaled_silu_scale,
+        )
     else:
+        if epilogue_scaled_silu_cols > 0:
+            raise ValueError("epilogue_scaled_silu is not supported for mma")
         kernel = Bf16GemmKernel(n, k, bias_dtype is not None, use_pdl=use_pdl)
     types = (
         x_type,
@@ -829,6 +902,8 @@ def _compile_projection_cached(
         output_dtype,
         bias_dtype,
         use_pdl,
+        epilogue_scaled_silu_cols,
+        epilogue_scaled_silu_scale if epilogue_scaled_silu_cols > 0 else 0.0,
     )
     fake = tuple(
         make_ptr(
@@ -849,7 +924,7 @@ def _compile_projection_cached(
             Int32(0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.selected", 7, key
+                "gemm.bf16_projection.selected", 8, key
             ),
         )
 
@@ -898,6 +973,8 @@ def compile_projection(
     block_threads: int,
     *,
     use_pdl: bool | None = None,
+    epilogue_scaled_silu_cols: int = 0,
+    epilogue_scaled_silu_scale: float = 0.25,
 ):
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
@@ -916,6 +993,8 @@ def compile_projection(
         bias_dtype,
         block_threads,
         resolved_pdl,
+        epilogue_scaled_silu_cols,
+        epilogue_scaled_silu_scale,
     )
 
 
