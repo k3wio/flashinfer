@@ -343,3 +343,104 @@ def test_high_sm_wide_n_default_stays_in_choices_and_effort_off():
     assert _weight_bytes(q_fp32) == 512 * 512 * 4
     q_bf16 = replace(q_fp32, weight_dtype="bfloat16")
     assert _weight_bytes(q_bf16) == 512 * 512 * 2
+
+
+def test_sm_count_96_threshold_and_1mib_boundary():
+    sm95 = DeviceIdentity("nvidia", (12, 0), 95, "SM95 Test")
+    sm96 = DeviceIdentity("nvidia", (12, 0), 96, "SM96 Test")
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    q_dram = replace(
+        query(),
+        max_rows=8,
+        in_features=10240,
+        out_features=336,
+        autotune_effort="default",
+    )
+    tc_splits_95 = {
+        c.split_k for _, c in TUNING.choices(q_dram, sm95) if c.backend == "tc"
+    }
+    tc_splits_96 = {
+        c.split_k for _, c in TUNING.choices(q_dram, sm96) if c.backend == "tc"
+    }
+    tc_splits_gb10 = {
+        c.split_k for _, c in TUNING.choices(q_dram, gb10) if c.backend == "tc"
+    }
+    assert 2 in tc_splits_95
+    assert 2 in tc_splits_gb10
+    assert tc_splits_96 and all(21 * sk >= 96 for sk in tc_splits_96)
+    assert TUNING.default_config(q_dram, sm96) == GemvConfig(backend="tc", split_k=5)
+
+    # 1 MiB boundary: 512 * 896 * 2 = 917,504 B (< 1 MiB) vs 512 * 1024 * 2 = 1 MiB.
+    q_below_1mib = replace(
+        query(),
+        max_rows=8,
+        in_features=896,
+        out_features=512,
+        autotune_effort="default",
+    )
+    q_at_1mib = replace(q_below_1mib, in_features=1024)
+    below_splits = {
+        c.split_k for _, c in TUNING.choices(q_below_1mib, sm96) if c.backend == "tc"
+    }
+    at_splits = {
+        c.split_k for _, c in TUNING.choices(q_at_1mib, sm96) if c.backend == "tc"
+    }
+    assert {1, 2} <= below_splits
+    assert 1 in at_splits
+    assert 2 not in at_splits
+    assert any(32 * sk >= 96 for sk in at_splits if sk > 1)
+
+
+def test_dram_split_k_floor_exempts_split_k_1_and_preserves_simt():
+    pro5000 = DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell")
+    pro6000 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    for device in (pro5000, pro6000):
+        for n, k, expect_sk1, expect_pruned_sk2 in (
+            (336, 10240, False, True),
+            (512, 2560, True, True),
+            (384, 5120, False, True),
+            (1024, 512, True, False),
+            (752, 2560, True, True),
+        ):
+            n_blocks = (n + 15) // 16
+            for rows in (6, 8, 12, 16):
+                q = replace(
+                    query(),
+                    max_rows=rows,
+                    in_features=k,
+                    out_features=n,
+                    autotune_effort="default",
+                )
+                default = TUNING.default_config(q, device)
+                selected = {c for _, c in TUNING.choices(q, device)}
+                off_selected = {
+                    c
+                    for _, c in TUNING.choices(
+                        replace(q, autotune_effort="off"), device
+                    )
+                }
+                audit_selected = {
+                    c
+                    for _, c in TUNING.choices(
+                        replace(q, autotune_effort="audit"), device
+                    )
+                }
+                assert default in selected
+                assert off_selected == {default}
+                assert selected <= audit_selected
+
+                tc_splits = {c.split_k for c in selected if c.backend == "tc"}
+                audit_tc_splits = {
+                    c.split_k for c in audit_selected if c.backend == "tc"
+                }
+                assert (1 in tc_splits) is expect_sk1
+                assert all(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
+                if expect_pruned_sk2:
+                    assert 2 not in tc_splits
+                    assert 2 in audit_tc_splits
+
+                # SIMT configs remain unpruned (beats TC on 384x5120 M=6,8).
+                simt_rows = {c.rows_per_tile for c in selected if c.backend == "simt"}
+                assert {1, 2, 4, 8} <= simt_rows
