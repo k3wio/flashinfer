@@ -953,16 +953,24 @@ def test_a4_csf_scale_readers_preserve_dense_graph_output(
         outputs.append(output)
         scratches.append(scratch)
     launches = [binding.a4_prefill_launches for binding in bindings]
-    assert launches[0].fc1 is launches[1].fc1
-    assert launches[0].fc2 is launches[1].fc2
+    inline = bool(launches[1].csf_inline_scales)
+    assert inline == (capacity == 320 and not ready)
+    if inline:
+        assert launches[0].fc1 is not launches[1].fc1
+        assert launches[0].fc2 is not launches[1].fc2
+    else:
+        assert launches[0].fc1 is launches[1].fc1
+        assert launches[0].fc2 is launches[1].fc2
     packed = owners[1]._impl.representation.value
     scale_scratch = (packed.w13_scale, packed.w2_scale)
     consumes_expanded = ready
 
     def reject_expansion(*args, **kwargs):
-        raise AssertionError("Caller-expanded scales must skip per-call expansion")
+        raise AssertionError(
+            "Inline CSF or caller-expanded scales must skip per-call expansion"
+        )
 
-    if ready:
+    if ready or inline:
         monkeypatch.setattr(Nvfp4CsfDecoder, "decode", reject_expansion)
     for buffer in scale_scratch:
         buffer.view(torch.uint8).fill_(0x7F)
@@ -973,6 +981,10 @@ def test_a4_csf_scale_readers_preserve_dense_graph_output(
     torch.cuda.synchronize()
     torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
     assert torch.isfinite(outputs[1]).all() and torch.count_nonzero(outputs[1])
+    if inline:
+        assert all(
+            torch.all(buffer.view(torch.uint8) == 0x7F) for buffer in scale_scratch
+        )
     graph = torch.cuda.CUDAGraph()
     stable = (*scratches[1], *scale_scratch, outputs[1])
     pointers = tuple(t.data_ptr() for t in stable)
@@ -999,7 +1011,12 @@ def test_a4_csf_scale_readers_preserve_dense_graph_output(
                 assert torch.cuda.max_memory_allocated() == allocated
                 assert pointers == tuple(t.data_ptr() for t in stable)
                 torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
-                if not consumes_expanded:
+                if inline:
+                    assert all(
+                        torch.all(buffer.view(torch.uint8) == 0x7F)
+                        for buffer in scale_scratch
+                    )
+                elif not consumes_expanded:
                     assert all(
                         not torch.all(buffer.view(torch.uint8) == 0x7F)
                         for buffer in scale_scratch
@@ -1162,3 +1179,627 @@ def test_a4_prefill_shared_workspace_pool_rebuilds_for_terms2(monkeypatch):
     # Subsequent terms=1 materialization reuses the larger terms=2 workspace in place.
     moe_impl.materialize_tp_moe_arena_workspaces(pool, caps=caps_t1)
     assert next(iter(pool.workspaces.values())) is ws_t2
+
+
+@pytest.mark.parametrize("tokens,split", [(130, 65), (2048, 1024)])
+def test_prequant_a4_shard_quant_and_moe_parity(tokens, split, tmp_path):
+    """Standalone A4 quantization matches full-tensor quant bit-exact across shards,
+    and prequantized A4 prefill matches prepared_moe_out under eager, fullgraph
+    torch.compile, and CUDA graph replay.
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    pytest.importorskip("triton")
+    device = require_b12x()
+    from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+        run_w4a16_a4_prefill,
+        run_w4a16_a4_quant,
+    )
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    case = _make_case(41)
+    case["plan"] = moe.plan_weights(
+        source=case["plan"].source,
+        activation=replace(case["plan"].activation, a4_prefill=True),
+        geometry=case["plan"].geometry,
+    )
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g)
+    x, ids, wts = _inputs(tokens, 42)
+
+    plan_t1 = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=TOPK),
+        routing=moe.RoutingSpec(deterministic_output=True),
+        invocation={"fast_math": True, "a4_prefill": True, "a4_prefill_terms": 1},
+    )
+    plan_t2 = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=TOPK),
+        routing=moe.RoutingSpec(deterministic_output=True),
+        invocation={"fast_math": True, "a4_prefill": True, "a4_prefill_terms": 2},
+    )
+    plan_a16 = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=TOPK),
+        routing=moe.RoutingSpec(deterministic_output=True),
+        invocation={"fast_math": True, "a4_prefill": False},
+    )
+    plan_small = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=4, top_k=TOPK),
+        routing=moe.RoutingSpec(deterministic_output=True),
+        invocation={"fast_math": True},
+    )
+    plan_multi = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(
+            max_tokens=tokens, top_k=TOPK, warmup_token_counts=(4,)
+        ),
+        routing=moe.RoutingSpec(deterministic_output=True),
+        invocation={"fast_math": True},
+    )
+
+    def make_prepare(a4_flag, rows=tokens):
+        def _prep(state):
+            sc = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=device)
+                for s in state.scratch.scratch_specs()
+            )
+            out = torch.empty_like(x[:rows])
+            b = state.bind(
+                a=x[:rows],
+                topk_ids=ids[:rows],
+                topk_weights=wts[:rows],
+                output=out,
+                scratch=sc,
+                input_scales_static=True,
+                a4_prefill=a4_flag,
+            )
+            return PreparedCall(run=lambda: state.run(b), output=out, owners=(sc, b))
+
+        return _prep
+
+    # Before preparation, supports_prequant_a4 returns False unless experts is supplied.
+    assert not moe.supports_prequant_a4(plan_t1, tokens)
+    assert moe.supports_prequant_a4(plan_t1, tokens, experts=experts)
+    assert moe.supports_prequant_a4(plan_t1, split, experts=experts)
+    assert not moe.supports_prequant_a4(plan_t1, 0, experts=experts)
+    assert not moe.supports_prequant_a4(plan_t1, tokens + 1, experts=experts)
+    assert not moe.supports_prequant_a4(plan_t2, tokens, experts=experts)
+    assert not moe.supports_prequant_a4(plan_a16, tokens, experts=experts)
+    assert not moe.supports_prequant_a4(plan_small, 4, experts=experts)
+    assert moe.supports_prequant_a4(plan_multi, tokens, experts=experts)
+    assert moe.supports_prequant_a4(plan_multi, 4, experts=experts)
+    assert not moe.supports_prequant_a4(plan_multi, tokens + 1, experts=experts)
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1, cache_dir=tmp_path
+    ) as session:
+        session.prepare(
+            (
+                plan_t1.request(name="t1", prepare_call=make_prepare(True)),
+                plan_t2.request(name="t2", prepare_call=make_prepare(True)),
+                plan_a16.request(name="a16", prepare_call=make_prepare(False)),
+                plan_small.request(name="small", prepare_call=make_prepare(False, 4)),
+                plan_multi.request(
+                    name="multi",
+                    prepare_calls={
+                        m: make_prepare(m == tokens, m) for m in plan_multi.token_counts
+                    },
+                ),
+            )
+        )
+
+        assert moe.supports_prequant_a4(plan_t1, tokens)
+        assert moe.supports_prequant_a4(plan_t1, split)
+        assert not moe.supports_prequant_a4(plan_t1, 0)
+        assert not moe.supports_prequant_a4(plan_t1, tokens + 1)
+        assert not moe.supports_prequant_a4(plan_t2, tokens)
+        assert not moe.supports_prequant_a4(plan_a16, tokens)
+        assert not moe.supports_prequant_a4(plan_small, 4)
+        assert moe.supports_prequant_a4(plan_multi, tokens)
+        assert moe.supports_prequant_a4(plan_multi, 4)
+        assert not moe.supports_prequant_a4(plan_multi, tokens + 1)
+
+        # Shard quantization + concat must be 100% bit-exact vs full quantization.
+        xq_full = torch.empty((tokens, H // 8), dtype=torch.int32, device=device)
+        xsf_full = torch.empty((tokens, H // 64), dtype=torch.int32, device=device)
+        moe.prepared_moe_a4_quant_out(x, xq_full, xsf_full, plan_t1.handle)
+
+        xq_s0 = torch.empty((split, H // 8), dtype=torch.int32, device=device)
+        xsf_s0 = torch.empty((split, H // 64), dtype=torch.int32, device=device)
+        xq_s1 = torch.empty((tokens - split, H // 8), dtype=torch.int32, device=device)
+        xsf_s1 = torch.empty(
+            (tokens - split, H // 64), dtype=torch.int32, device=device
+        )
+        moe.prepared_moe_a4_quant_out(
+            x[:split].contiguous(), xq_s0, xsf_s0, plan_t1.handle
+        )
+        moe.prepared_moe_a4_quant_out(
+            x[split:].contiguous(), xq_s1, xsf_s1, plan_t1.handle
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(torch.cat((xq_s0, xq_s1), dim=0), xq_full)
+        assert torch.equal(torch.cat((xsf_s0, xsf_s1), dim=0), xsf_full)
+
+        # Multi-capacity _FusedMoeCapacityState quantization on rows=4 must match prefix bit-exact.
+        xq_m4 = torch.empty((4, H // 8), dtype=torch.int32, device=device)
+        xsf_m4 = torch.empty((4, H // 64), dtype=torch.int32, device=device)
+        moe.prepared_moe_a4_quant_out(
+            x[:4].contiguous(), xq_m4, xsf_m4, plan_multi.handle
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(xq_m4, xq_full[:4])
+        assert torch.equal(xsf_m4, xsf_full[:4])
+
+        # Zero-row quantization is a safe no-op.
+        moe.prepared_moe_a4_quant_out(
+            torch.empty((0, H), dtype=torch.bfloat16, device=device),
+            torch.empty((0, H // 8), dtype=torch.int32, device=device),
+            torch.empty((0, H // 64), dtype=torch.int32, device=device),
+            plan_t1.handle,
+        )
+
+        scratch_nbytes = plan_t1.scratch_specs()[0].nbytes
+        sc_ref = torch.empty(scratch_nbytes, dtype=torch.uint8, device=device)
+        sc_pre = torch.empty(scratch_nbytes, dtype=torch.uint8, device=device)
+        out_ref = torch.empty_like(x)
+        out_pre = torch.empty_like(x)
+
+        moe.prepared_moe_out(
+            x,
+            wts,
+            ids,
+            out_ref,
+            sc_ref,
+            [],
+            [],
+            plan_t1.handle,
+            True,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+            True,
+        )
+        moe.prepared_moe_a4_prequant_out(
+            xq_full,
+            xsf_full,
+            wts,
+            ids,
+            out_pre,
+            sc_pre,
+            [],
+            [],
+            plan_t1.handle,
+            True,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out_pre).all() and torch.count_nonzero(out_pre)
+        assert torch.equal(out_pre, out_ref)
+
+        # torch.compile(fullgraph=True) parity for both custom ops.
+        a4_quant_op = moe.prepared_moe_a4_quant_out
+        a4_prequant_op = moe.prepared_moe_a4_prequant_out
+        t1_handle = int(plan_t1.handle)
+
+        def _compiled_pipeline(inp, w_t, id_t):
+            q = torch.empty(
+                (inp.shape[0], H // 8), dtype=torch.int32, device=inp.device
+            )
+            sf = torch.empty(
+                (inp.shape[0], H // 64), dtype=torch.int32, device=inp.device
+            )
+            a4_quant_op(inp, q, sf, t1_handle)
+            out = torch.empty_like(inp)
+            sc = torch.empty(scratch_nbytes, dtype=torch.uint8, device=inp.device)
+            a4_prequant_op(
+                q,
+                sf,
+                w_t,
+                id_t,
+                out,
+                sc,
+                [],
+                [],
+                t1_handle,
+                True,
+                None,
+                None,
+                None,
+                None,
+                None,
+                False,
+            )
+            return out
+
+        compiled = torch.compile(_compiled_pipeline, fullgraph=True)
+        out_compiled = compiled(x, wts, ids)
+        torch.cuda.synchronize(device)
+        assert torch.equal(out_compiled, out_ref)
+
+        # CUDA graph capture and 2x replay with mutated inputs and poisoned output/scratch.
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                moe.prepared_moe_a4_quant_out(x, xq_full, xsf_full, plan_t1.handle)
+                moe.prepared_moe_a4_prequant_out(
+                    xq_full,
+                    xsf_full,
+                    wts,
+                    ids,
+                    out_pre,
+                    sc_pre,
+                    [],
+                    [],
+                    plan_t1.handle,
+                    True,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    False,
+                )
+            for seed in (43, 44):
+                nx, nids, nwts = _inputs(tokens, seed)
+                x.copy_(nx)
+                ids.copy_(nids)
+                wts.copy_(nwts)
+                moe.prepared_moe_out(
+                    x,
+                    wts,
+                    ids,
+                    out_ref,
+                    sc_ref,
+                    [],
+                    [],
+                    plan_t1.handle,
+                    True,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    False,
+                    True,
+                )
+                xq_full.fill_(0x5A5A5A5A)
+                xsf_full.fill_(0x5A5A5A5A)
+                out_pre.fill_(float("nan"))
+                sc_pre.fill_(0x7F)
+                torch.cuda.synchronize(device)
+                allocated = torch.cuda.memory_allocated(device)
+                graph.replay()
+                torch.cuda.synchronize(device)
+                assert torch.cuda.memory_allocated(device) == allocated
+                assert torch.equal(out_pre, out_ref)
+        finally:
+            graph.reset()
+
+        # Fail-closed validation checks (standardized on ValueError).
+        sc_a16 = torch.empty(
+            plan_a16.scratch_specs()[0].nbytes, dtype=torch.uint8, device=device
+        )
+        sc_t2 = torch.empty(
+            plan_t2.scratch_specs()[0].nbytes, dtype=torch.uint8, device=device
+        )
+        with pytest.raises(ValueError, match="terms==1"):
+            moe.prepared_moe_a4_quant_out(x, xq_full, xsf_full, plan_t2.handle)
+        with pytest.raises(ValueError, match="terms==1"):
+            moe.prepared_moe_a4_quant_out(x, xq_full, xsf_full, plan_a16.handle)
+        with pytest.raises(ValueError):
+            moe.prepared_moe_a4_prequant_out(
+                xq_full,
+                xsf_full,
+                wts,
+                ids,
+                out_pre,
+                sc_a16,
+                [],
+                [],
+                plan_a16.handle,
+                True,
+                None,
+                None,
+                None,
+                None,
+                None,
+                False,
+            )
+        with pytest.raises(ValueError, match="terms == 1"):
+            moe.prepared_moe_a4_prequant_out(
+                xq_full,
+                xsf_full,
+                wts,
+                ids,
+                out_pre,
+                sc_t2,
+                [],
+                [],
+                plan_t2.handle,
+                True,
+                None,
+                None,
+                None,
+                None,
+                None,
+                False,
+            )
+        state_t1 = plan_t1._prepared.state
+        variant_t1 = (
+            state_t1.for_tokens(tokens) if hasattr(state_t1, "for_tokens") else state_t1
+        )
+        state_t2 = plan_t2._prepared.state
+        variant_t2 = (
+            state_t2.for_tokens(tokens) if hasattr(state_t2, "for_tokens") else state_t2
+        )
+        state_a16 = plan_a16._prepared.state
+        variant_a16 = (
+            state_a16.for_tokens(tokens)
+            if hasattr(state_a16, "for_tokens")
+            else state_a16
+        )
+        a4_launches_t1 = variant_t1.w4a16_launches.a4_prefill
+
+        # _FusedMoeState.bind fail-closed checks (must fail at bind() time, not run()).
+        with pytest.raises(ValueError, match="must both be provided"):
+            variant_t1.bind(
+                a=out_pre,
+                prequant_a4_x_q=xq_full,
+                topk_weights=wts,
+                topk_ids=ids,
+                output=out_pre,
+                scratch=(sc_pre,),
+                input_scales_static=True,
+                a4_prefill=True,
+            )
+        with pytest.raises(ValueError, match="must both be provided"):
+            variant_t1.bind(
+                a=out_pre,
+                prequant_a4_x_sf=xsf_full,
+                topk_weights=wts,
+                topk_ids=ids,
+                output=out_pre,
+                scratch=(sc_pre,),
+                input_scales_static=True,
+                a4_prefill=True,
+            )
+        with pytest.raises(ValueError, match="MXFP8 prequant"):
+            variant_t1.bind(
+                a=out_pre,
+                prequant_a_values=xq_full,
+                prequant_a_scales=xsf_full,
+                prequant_a4_x_q=xq_full,
+                prequant_a4_x_sf=xsf_full,
+                topk_weights=wts,
+                topk_ids=ids,
+                output=out_pre,
+                scratch=(sc_pre,),
+                input_scales_static=True,
+                a4_prefill=True,
+            )
+        with pytest.raises(ValueError, match="active A4 prefill launch"):
+            variant_a16.bind(
+                a=out_pre,
+                prequant_a4_x_q=xq_full,
+                prequant_a4_x_sf=xsf_full,
+                topk_weights=wts,
+                topk_ids=ids,
+                output=out_pre,
+                scratch=(sc_a16,),
+                input_scales_static=True,
+                a4_prefill=False,
+            )
+        with pytest.raises(ValueError, match="terms == 1"):
+            variant_t2.bind(
+                a=out_pre,
+                prequant_a4_x_q=xq_full,
+                prequant_a4_x_sf=xsf_full,
+                topk_weights=wts,
+                topk_ids=ids,
+                output=out_pre,
+                scratch=(sc_t2,),
+                input_scales_static=True,
+                a4_prefill=True,
+            )
+
+        # Standalone run_w4a16_a4_quant negative checks (shape, dtype, alignment, overlap).
+        with pytest.raises(ValueError, match="hidden mismatch"):
+            run_w4a16_a4_quant(
+                torch.empty((tokens, H // 2), dtype=torch.bfloat16, device=device),
+                a1_gscale=a1g,
+                x_q=xq_full,
+                x_sf=xsf_full,
+                launches=a4_launches_t1,
+            )
+        with pytest.raises(ValueError, match="a1_gscale"):
+            run_w4a16_a4_quant(
+                x,
+                a1_gscale=torch.empty((0,), dtype=torch.float32, device=device),
+                x_q=xq_full,
+                x_sf=xsf_full,
+                launches=a4_launches_t1,
+            )
+        with pytest.raises(ValueError, match="x_q must be contiguous"):
+            run_w4a16_a4_quant(
+                x,
+                a1_gscale=a1g,
+                x_q=xq_full[:, :-1].contiguous(),
+                x_sf=xsf_full,
+                launches=a4_launches_t1,
+            )
+        with pytest.raises(ValueError, match="x_sf must be contiguous"):
+            run_w4a16_a4_quant(
+                x,
+                a1_gscale=a1g,
+                x_q=xq_full,
+                x_sf=xsf_full[:, :-1].contiguous(),
+                launches=a4_launches_t1,
+            )
+        with pytest.raises(ValueError, match="CUDA BF16 input"):
+            moe.prepared_moe_a4_quant_out(
+                torch.tensor(1.0, dtype=torch.bfloat16, device=device),
+                xq_full,
+                xsf_full,
+                plan_t1.handle,
+            )
+        with pytest.raises(ValueError, match="CUDA BF16 input"):
+            run_w4a16_a4_quant(
+                x.cpu(),
+                a1_gscale=a1g.cpu(),
+                x_q=xq_full.cpu(),
+                x_sf=xsf_full.cpu(),
+                launches=a4_launches_t1,
+            )
+        unaligned_xq_raw = torch.empty(
+            tokens * (H // 8) + 1, dtype=torch.int32, device=device
+        )
+        unaligned_xq = unaligned_xq_raw[1:].view(tokens, H // 8)
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            run_w4a16_a4_quant(
+                x,
+                a1_gscale=a1g,
+                x_q=unaligned_xq,
+                x_sf=xsf_full,
+                launches=a4_launches_t1,
+            )
+        overlap_raw = torch.empty(tokens * (H // 8), dtype=torch.int32, device=device)
+        with pytest.raises(ValueError, match="must not overlap"):
+            run_w4a16_a4_quant(
+                x,
+                a1_gscale=a1g,
+                x_q=overlap_raw.view(tokens, H // 8),
+                x_sf=overlap_raw[: tokens * (H // 64)].view(tokens, H // 64),
+                launches=a4_launches_t1,
+            )
+
+        # Direct run_w4a16_a4_prefill negative checks (alignment, overlap, tokens == 0).
+        prepared_w = experts._impl.representation.value
+        cache13_dir = torch.empty(
+            tokens * TOPK * H, dtype=torch.bfloat16, device=device
+        )
+        cache2_dir = torch.empty(
+            a4_launches_t1.scratch_bytes(tokens), dtype=torch.uint8, device=device
+        )
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            run_w4a16_a4_prefill(
+                x,
+                prepared_w,
+                wts,
+                ids,
+                a1_gscale=a1g,
+                a2_gscale=a2g,
+                intermediate_cache13=cache13_dir,
+                intermediate_cache2=cache2_dir,
+                output=out_pre,
+                launches=a4_launches_t1,
+                prequant_x_q=unaligned_xq,
+                prequant_x_sf=xsf_full,
+            )
+        aliased_xq = (
+            cache2_dir[: tokens * (H // 8) * 4].view(torch.int32).view(tokens, H // 8)
+        )
+        with pytest.raises(ValueError, match="must not overlap"):
+            run_w4a16_a4_prefill(
+                x,
+                prepared_w,
+                wts,
+                ids,
+                a1_gscale=a1g,
+                a2_gscale=a2g,
+                intermediate_cache13=cache13_dir,
+                intermediate_cache2=cache2_dir,
+                output=out_pre,
+                launches=a4_launches_t1,
+                prequant_x_q=aliased_xq,
+                prequant_x_sf=xsf_full,
+            )
+        zero_x = torch.empty((0, H), dtype=torch.bfloat16, device=device)
+        zero_out = torch.empty((0, H), dtype=torch.bfloat16, device=device)
+        zero_wts = torch.empty((0, TOPK), dtype=torch.float32, device=device)
+        zero_ids = torch.empty((0, TOPK), dtype=torch.int32, device=device)
+        assert (
+            run_w4a16_a4_prefill(
+                zero_x,
+                prepared_w,
+                zero_wts,
+                zero_ids,
+                a1_gscale=a1g,
+                a2_gscale=a2g,
+                intermediate_cache13=cache13_dir,
+                intermediate_cache2=cache2_dir,
+                output=zero_out,
+                launches=a4_launches_t1,
+            )
+            is zero_out
+        )
+        assert (
+            run_w4a16_a4_prefill(
+                zero_x,
+                prepared_w,
+                zero_wts,
+                zero_ids,
+                a1_gscale=a1g,
+                a2_gscale=a2g,
+                intermediate_cache13=cache13_dir,
+                intermediate_cache2=cache2_dir,
+                output=zero_out,
+                launches=a4_launches_t1,
+                prequant_x_q=torch.empty((0, H // 8), dtype=torch.int32, device=device),
+                prequant_x_sf=torch.empty(
+                    (0, H // 64), dtype=torch.int32, device=device
+                ),
+            )
+            is zero_out
+        )
+
+    # Released plans must report False after session exit.
+    assert not moe.supports_prequant_a4(plan_t1, tokens)
+
+
+def test_declared_query_supports_prequant_a4_allows_zero_route_num_experts():
+    """Separate-router models populate ExecutionCapacity.route_num_experts == 0
+    when no expert-map remapping is active; _declared_query_supports_prequant_a4
+    must accept 0 and None identically while rejecting nonzero mismatches.
+    """
+    from types import SimpleNamespace
+
+    from b12x.moe.fused_moe._binding_ops import _declared_query_supports_prequant_a4
+
+    def _make_query(route_num_experts):
+        return SimpleNamespace(
+            num_tokens=128,
+            quant_mode="w4a16",
+            a4_prefill=True,
+            output_layout="token",
+            apply_router_weight_on_input=False,
+            collect_activation_amax=False,
+            route_num_experts=route_num_experts,
+            num_experts=512,
+            controls={"w4a16_a4_prefill_enabled": True, "w4a16_a4_prefill_terms": 1},
+            w4a16_weight_layout="packed",
+            w4a16_scale_format="e4m3_k16",
+            activation="silu",
+            swiglu_limit=None,
+            io_dtype="bfloat16",
+            hidden_size=2560,
+            intermediate_size=640,
+            top_k=8,
+            routed_rows=128 * 8,
+        )
+
+    assert _declared_query_supports_prequant_a4(_make_query(0), 128) is True
+    assert _declared_query_supports_prequant_a4(_make_query(None), 128) is True
+    assert _declared_query_supports_prequant_a4(_make_query(512), 128) is True
+    assert _declared_query_supports_prequant_a4(_make_query(513), 128) is False

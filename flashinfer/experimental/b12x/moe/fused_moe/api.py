@@ -13,6 +13,8 @@ from ...preparation.types import FrozenMapping, Plan, require_prepared
 from . import META
 from ._binding_ops import (
     materialize_scale_templates,
+    prepared_moe_a4_prequant_out,
+    prepared_moe_a4_quant_out,
     prepared_moe_mxfp8_out,
     prepared_moe_out,
     prepared_moe_prequant_out,
@@ -20,6 +22,7 @@ from ._binding_ops import (
     release_scale_templates,
     release_weight_views,
     scale_buffers,
+    supports_prequant_a4,
     supports_prequant_mxfp8,
 )
 from ._compat import Caps
@@ -549,6 +552,8 @@ __all__ = [
     "B12XFP4ExpertWeights",
     "is_w13_normalized",
     "materialize_scale_templates",
+    "prepared_moe_a4_prequant_out",
+    "prepared_moe_a4_quant_out",
     "prepared_moe_mxfp8_out",
     "prepared_moe_out",
     "prepared_moe_prequant_out",
@@ -556,6 +561,7 @@ __all__ = [
     "release_scale_templates",
     "release_weight_views",
     "scale_buffers",
+    "supports_prequant_a4",
     "supports_prequant_mxfp8",
     "supports_route_output",
     "token_outer_clear",

@@ -454,6 +454,280 @@ def _fake_prequant(
     pass
 
 
+def _declared_query_supports_prequant_a4(query, tokens: int) -> bool:
+    from .._shared.kernels.w4a16.prefill_a4_config import (
+        a4_prefill_block_m,
+        a4_prefill_supported,
+    )
+    from ._preparation import _decode_scalar
+
+    if (
+        query is None
+        or tokens <= 0
+        or tokens > int(query.num_tokens)
+        or query.quant_mode != "w4a16"
+        or query.a4_prefill is False
+        or query.output_layout != "token"
+        or query.apply_router_weight_on_input
+        or query.collect_activation_amax
+        or (
+            query.route_num_experts
+            and int(query.route_num_experts) != int(query.num_experts)
+        )
+    ):
+        return False
+    controls = getattr(query, "controls", {})
+    if not bool(controls.get("w4a16_a4_prefill_enabled", False)):
+        return False
+    if int(controls.get("w4a16_a4_prefill_terms", 1)) != 1:
+        return False
+    if not a4_prefill_supported(
+        prepared_layout=query.w4a16_weight_layout,
+        scale_format=query.w4a16_scale_format,
+        activation=query.activation,
+        is_gated=query.activation == "silu",
+        swiglu_limit=_decode_scalar(query.swiglu_limit),
+        dtype=query.io_dtype,
+        hidden_size=int(query.hidden_size),
+        intermediate_size=int(query.intermediate_size),
+    ):
+        return False
+    block_m = a4_prefill_block_m(
+        int(query.num_tokens), int(query.top_k), int(query.num_experts)
+    )
+    return int(query.routed_rows) >= block_m
+
+
+def _declared_plan_supports_prequant_a4(plan, tokens: int, experts) -> bool:
+    experts_impl = getattr(experts, "_impl", experts)
+    if (
+        experts_impl is None
+        or not getattr(experts_impl, "a4_prefill_scales", False)
+        or getattr(experts_impl, "a1_gscale", None) is None
+    ):
+        return False
+    variants = getattr(plan, "variants", None)
+    if variants:
+        capacity = max(variants, default=0)
+        if not 0 < tokens <= capacity:
+            return False
+        metadata = getattr(plan, "capacity_metadata", {})
+        cutoff = int(metadata.get("a16_max_tokens", 0))
+        if 0 < tokens <= cutoff and tokens not in variants:
+            primary_cap = cutoff
+        elif tokens in variants:
+            primary_cap = tokens
+        else:
+            primary_cap = capacity
+        if _declared_query_supports_prequant_a4(
+            getattr(variants[primary_cap], "query", None), tokens
+        ):
+            return True
+        return any(
+            cap > primary_cap
+            and _declared_query_supports_prequant_a4(
+                getattr(child, "query", None), tokens
+            )
+            for cap, child in sorted(variants.items())
+        )
+    return _declared_query_supports_prequant_a4(getattr(plan, "query", None), tokens)
+
+
+def supports_prequant_a4(plan, tokens: int, *, experts=None) -> bool:
+    """Return True if the MoE plan accepts pre-quantized terms==1 A4 activations.
+
+    When ``plan`` is prepared, inspects the active prepared state (returning
+    False once released). When ``experts`` is also provided on an unprepared
+    ``plan``, evaluates the plan declaration against ``experts`` without
+    requiring session preparation.
+    """
+    tokens = int(tokens)
+    if tokens <= 0:
+        return False
+    prepared = getattr(plan, "_prepared", None)
+    if prepared is None or getattr(prepared, "closed", False):
+        if prepared is None and experts is not None:
+            return _declared_plan_supports_prequant_a4(plan, tokens, experts)
+        return False
+    state = getattr(prepared, "state", None)
+    if state is None:
+        return False
+    if hasattr(state, "for_tokens"):
+        try:
+            variant = state.for_tokens(tokens, a4_prefill=True)
+        except ValueError:
+            return False
+    else:
+        variant = state
+    if not hasattr(variant, "_a4_launch_for"):
+        return False
+    caps = getattr(getattr(variant, "scratch", None), "caps", None)
+    max_tokens = int(getattr(caps, "max_tokens", 0))
+    if tokens > max_tokens:
+        return False
+    collect_amax = bool(getattr(caps, "collect_activation_amax", False))
+    try:
+        a4 = variant._a4_launch_for(
+            num_tokens=tokens,
+            a4_prefill=True,
+            route_ids_dtype=torch.int32,
+            has_route_map=False,
+            collect_activation_amax=collect_amax,
+        )
+    except ValueError:
+        return False
+    if a4 is None or int(getattr(a4, "terms", 0)) != 1:
+        return False
+    resolved_experts = getattr(variant, "execution_experts", None) or getattr(
+        getattr(variant, "experts", None), "_impl", None
+    )
+    return bool(
+        resolved_experts is not None
+        and getattr(resolved_experts, "a4_prefill_scales", False)
+        and getattr(resolved_experts, "a1_gscale", None) is not None
+    )
+
+
+@torch.library.custom_op(
+    "b12x::prepared_moe_a4_quant_out",
+    mutates_args=("x_q", "x_sf"),
+)
+def prepared_moe_a4_quant_out(
+    a: torch.Tensor,
+    x_q: torch.Tensor,
+    x_sf: torch.Tensor,
+    plan_handle: int,
+) -> None:
+    """Quantize arbitrary BF16 ``[rows, hidden]`` shards with the plan's terms==1 A4 launcher.
+
+    Standalone quantization is independent of the plan's MoE token capacity
+    (``max_tokens``); ``supports_prequant_a4(plan, tokens)`` checks full MoE
+    capacity eligibility.
+    """
+    from .._shared.kernels.w4a16.prefill_a4 import run_w4a16_a4_quant
+
+    state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
+    rows = int(a.shape[0]) if a.ndim >= 1 else 0
+    variant = None
+    if hasattr(state, "for_tokens") and rows > 0:
+        try:
+            variant = state.for_tokens(rows, a4_prefill=True)
+        except ValueError:
+            variant = None
+    elif not hasattr(state, "for_tokens"):
+        variant = state
+    w4a16 = None if variant is None else getattr(variant, "w4a16_launches", None)
+    a4 = None if w4a16 is None else getattr(w4a16, "a4_prefill", None)
+    if (
+        a4 is not None
+        and int(getattr(a4, "terms", 0)) == 1
+        and getattr(variant, "a4_prefill", None) is not False
+    ):
+        state = variant
+    else:
+        a4 = None
+        if hasattr(state, "variants"):
+            for cand in state.variants.values():
+                if getattr(cand, "a4_prefill", None) is False:
+                    continue
+                v_w4 = getattr(cand, "w4a16_launches", None)
+                v_a4 = None if v_w4 is None else getattr(v_w4, "a4_prefill", None)
+                if v_a4 is not None and int(getattr(v_a4, "terms", 0)) == 1:
+                    a4 = v_a4
+                    state = cand
+                    break
+    if a4 is None:
+        raise ValueError(
+            "prepared MoE plan has no terms==1 A4 prefill quantization launcher"
+        )
+    experts = getattr(state, "execution_experts", None) or state.experts._impl
+    if not getattr(experts, "a4_prefill_scales", False) or experts.a1_gscale is None:
+        raise ValueError(
+            "A4 prefill quantization requires calibrated experts.a1_gscale"
+        )
+    run_w4a16_a4_quant(a, a1_gscale=experts.a1_gscale, x_q=x_q, x_sf=x_sf, launches=a4)
+
+
+@prepared_moe_a4_quant_out.register_fake
+def _fake_a4_quant(a, x_q, x_sf, plan_handle) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "b12x::prepared_moe_a4_prequant_out",
+    mutates_args=("output", "scratch", "activation_amax", "scale_storage"),
+)
+def prepared_moe_a4_prequant_out(
+    x_q: torch.Tensor,
+    x_sf: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    output: torch.Tensor,
+    scratch: torch.Tensor,
+    scale_inputs: list[torch.Tensor],
+    scale_storage: list[torch.Tensor],
+    plan_handle: int,
+    input_scales_static: bool,
+    fast_math: bool | None,
+    activation_amax: torch.Tensor | None,
+    layer_idx: int | None,
+    route_expert_map: torch.Tensor | None,
+    output_expert_map: torch.Tensor | None,
+    scales_expanded: bool,
+) -> None:
+    state = require_prepared(plan_from_handle(plan_handle), "moe.decode", output.device)
+    scale_buffers = scale_storage or scale_inputs
+    # Pass output only as a geometry carrier (never read because prequant A4 skips quant).
+    binding = state.bind(
+        a=output,
+        prequant_a4_x_q=x_q,
+        prequant_a4_x_sf=x_sf,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        output=output,
+        scratch=scratch,
+        input_scales_static=input_scales_static,
+        fast_math=fast_math,
+        activation_amax=activation_amax,
+        layer_idx=layer_idx,
+        route_expert_map=route_expert_map,
+        output_expert_map=output_expert_map,
+        scales_expanded=scales_expanded,
+        a4_prefill=True,
+        _scale_buffers=scale_buffers,
+        _weight_views_cache=_weight_views_cache(state, scale_buffers),
+    )
+    if binding.a4_prefill_launches is None:
+        raise ValueError(
+            "prepared_moe_a4_prequant_out requires an active A4 prefill launch"
+        )
+    if int(binding.a4_prefill_launches.terms) != 1:
+        raise ValueError("prequantized A4 prefill requires terms == 1")
+    state.run(_bind_scale_buffers(binding, scale_buffers))
+
+
+@prepared_moe_a4_prequant_out.register_fake
+def _fake_a4_prequant(
+    x_q,
+    x_sf,
+    topk_weights,
+    topk_ids,
+    output,
+    scratch,
+    scale_inputs,
+    scale_storage,
+    plan_handle,
+    input_scales_static,
+    fast_math,
+    activation_amax,
+    layer_idx,
+    route_expert_map,
+    output_expert_map,
+    scales_expanded,
+) -> None:
+    pass
+
+
 @torch.library.custom_op(
     "b12x::prepared_routed_moe_out",
     mutates_args=(

@@ -1379,6 +1379,8 @@ class TPMoEFP4Binding:
     kernel_workspace: torch.Tensor | None = None
     prequant_a_values: torch.Tensor | None = None
     prequant_a_scales: torch.Tensor | None = None
+    prequant_a4_x_q: torch.Tensor | None = None
+    prequant_a4_x_sf: torch.Tensor | None = None
     # Preserve the route geometry selected by the caller-owned scratch plan.
     # Re-running the live-batch heuristic here can select a smaller block than
     # the arena was sized for (for example, planned 64 versus live 48).
@@ -14603,6 +14605,31 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
     topk_weights = binding.topk_weights
     topk_ids = binding.topk_ids
     a4_launches = getattr(binding, "a4_prefill_launches", None)
+    if binding.prequant_a4_x_q is not None or binding.prequant_a4_x_sf is not None:
+        if a4_launches is None:
+            raise ValueError(
+                "prequantized A4 inputs require an active A4 prefill launch"
+            )
+        from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+            validate_prequant_a4_inputs,
+        )
+
+        target_device = (
+            binding.output.device if binding.output is not None else a.device
+        )
+        validate_prequant_a4_inputs(
+            tokens=int(a.shape[0]),
+            hidden_size=int(a4_launches.hidden_size),
+            device=target_device,
+            terms=a4_launches.terms,
+            prequant_x_q=binding.prequant_a4_x_q,
+            prequant_x_sf=binding.prequant_a4_x_sf,
+            forbidden_buffers=(
+                binding.intermediate_cache2,
+                binding.intermediate_cache13,
+                binding.output,
+            ),
+        )
     csf_reset_barriers = (
         experts.nvfp4_csf is not None
         and binding.implementation == "micro"
@@ -14934,6 +14961,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 intermediate_cache2=intermediate_cache2,
                 output=scatter_output,
                 launches=a4_launches,
+                prequant_x_q=binding.prequant_a4_x_q,
+                prequant_x_sf=binding.prequant_a4_x_sf,
             )
         result = run_w4a16_moe(
             a,

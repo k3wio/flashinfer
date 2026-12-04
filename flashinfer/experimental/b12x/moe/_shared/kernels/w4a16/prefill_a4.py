@@ -72,6 +72,15 @@ from b12x._lib.intrinsics.quantization import (
     quantize_block_fp4,
     quantize_block_fp4_fast,
 )
+from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+    BLOCK_M,
+    a4_prefill_enabled,
+    a4_prefill_supported,
+    a4_prefill_terms,
+    a4_prefill_warps,
+    tensors_overlap,
+    validate_prequant_a4_inputs,
+)
 
 # Position m of a 16-group holds physical K offset PI[m].
 PI = (0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15)
@@ -80,7 +89,6 @@ WORD_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)
 # Global scale of the W4A16 packed weights: g * 2**119 / f (BF16 activations).
 PACKED_GLOBAL_LIFT = 2.0**-119
 
-BLOCK_M = 128
 TILE_K = 64
 NUM_WARPS = 8
 A_STAGE_BYTES = BLOCK_M * 32
@@ -1122,62 +1130,6 @@ A4_PREFILL_ROUTE_BLOCK = BLOCK_M
 _FAKE_ELEMENTS = 1 << 30
 
 
-def a4_prefill_enabled() -> bool:
-    """Whether calibrated weights prepare explicit A4-prefill capability."""
-    import os
-
-    value = os.environ.get("B12X_W4A16_A4_PREFILL", "0")
-    if value not in ("0", "1"):
-        raise ValueError("B12X_W4A16_A4_PREFILL must be 0 or 1")
-    return value == "1"
-
-
-def a4_prefill_terms() -> int:
-    """Activation planes of the A4 prefill path: 1 = NVFP4, 2 = NVFP4 value +
-    NVFP4 residual;
-    ``B12X_W4A16_A4_PREFILL_TERMS``."""
-    import os
-
-    value = int(os.environ.get("B12X_W4A16_A4_PREFILL_TERMS", "1") or 1)
-    if value not in (1, 2):
-        raise ValueError("B12X_W4A16_A4_PREFILL_TERMS must be 1 or 2")
-    return value
-
-
-def a4_prefill_warps() -> int:
-    """GEMM CTA size of the A4 prefill path (``B12X_W4A16_A4_PREFILL_WARPS``): 8
-    warps with 64-row warp tiles (the default) or 16 warps with 32-row tiles."""
-    import os
-
-    value = int(os.environ.get("B12X_W4A16_A4_PREFILL_WARPS", "8") or 8)
-    if value not in (8, 16):
-        raise ValueError("B12X_W4A16_A4_PREFILL_WARPS must be 8 or 16")
-    return value
-
-
-def a4_prefill_supported(
-    *,
-    prepared_layout: str,
-    scale_format: str,
-    activation: str,
-    is_gated: bool,
-    swiglu_limit: float | None,
-    dtype: torch.dtype,
-    hidden_size: int,
-    intermediate_size: int,
-) -> bool:
-    return (
-        prepared_layout == "packed"
-        and scale_format == "e4m3_k16"
-        and activation == "silu"
-        and bool(is_gated)
-        and dtype == torch.bfloat16
-        and (swiglu_limit is None or (math.isfinite(swiglu_limit) and swiglu_limit > 0))
-        and hidden_size % 256 == 0
-        and intermediate_size % 64 == 0
-    )
-
-
 @dataclass(frozen=True)
 class W4A16A4PrefillLaunches:
     """Compiled A4 prefill pipeline for one W4A16 capacity."""
@@ -1470,6 +1422,91 @@ def a4_prefill_fits(
     )
 
 
+def run_w4a16_a4_quant(
+    a: torch.Tensor,
+    *,
+    a1_gscale: torch.Tensor,
+    x_q: torch.Tensor,
+    x_sf: torch.Tensor,
+    launches: W4A16A4PrefillLaunches,
+) -> None:
+    """Quantize BF16 ``[rows, K]`` into A4-packed ``x_q`` and ``x_sf`` (``terms == 1``)."""
+    from cutlass.cute.runtime import make_ptr
+
+    from b12x._lib.utils.device import current_cuda_stream
+
+    if launches.terms != 1:
+        raise ValueError("standalone A4 packed quantization requires terms == 1")
+    if (
+        not a.is_cuda
+        or a.ndim != 2
+        or a.dtype != torch.bfloat16
+        or not a.is_contiguous()
+    ):
+        raise ValueError("run_w4a16_a4_quant requires contiguous 2D CUDA BF16 input")
+    rows, hidden = int(a.shape[0]), int(a.shape[1])
+    if hidden != launches.hidden_size:
+        raise ValueError(
+            f"A4 packed quantization hidden mismatch: expected {launches.hidden_size}, got {hidden}"
+        )
+    if (
+        x_q.shape != (rows, hidden // 8)
+        or x_q.dtype != torch.int32
+        or not x_q.is_contiguous()
+        or x_q.device != a.device
+    ):
+        raise ValueError(
+            f"x_q must be contiguous int32 [{rows}, {hidden // 8}] on {a.device}"
+        )
+    if (
+        x_sf.shape != (rows, hidden // 64)
+        or x_sf.dtype != torch.int32
+        or not x_sf.is_contiguous()
+        or x_sf.device != a.device
+    ):
+        raise ValueError(
+            f"x_sf must be contiguous int32 [{rows}, {hidden // 64}] on {a.device}"
+        )
+    if (
+        a1_gscale.dtype != torch.float32
+        or not a1_gscale.is_contiguous()
+        or a1_gscale.device != a.device
+        or a1_gscale.numel() == 0
+    ):
+        raise ValueError(
+            f"a1_gscale must be a contiguous non-empty float32 tensor on {a.device}"
+        )
+    if rows == 0:
+        return
+    if a.data_ptr() % 16 != 0 or x_q.data_ptr() % 16 != 0:
+        raise ValueError("run_w4a16_a4_quant requires 16-byte aligned a and x_q")
+    if (
+        tensors_overlap(a, x_q)
+        or tensors_overlap(a, x_sf)
+        or tensors_overlap(x_q, x_sf)
+        or tensors_overlap(a1_gscale, x_q)
+        or tensors_overlap(a1_gscale, x_sf)
+    ):
+        raise ValueError("run_w4a16_a4_quant buffers must not overlap in storage")
+    stream = current_cuda_stream()
+    a1 = a1_gscale.view(-1)
+    u32 = cutlass.Uint32
+    launches.quant(
+        make_ptr(
+            cutlass.BFloat16, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        ),
+        make_ptr(
+            cutlass.Float32, a1.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+        ),
+        make_ptr(u32, x_q.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(u32, x_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(u32, x_q.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(u32, x_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+        Int32(rows),
+        stream,
+    )
+
+
 def run_w4a16_a4_prefill(
     a: torch.Tensor,
     prepared,
@@ -1482,6 +1519,8 @@ def run_w4a16_a4_prefill(
     intermediate_cache2: torch.Tensor,
     output: torch.Tensor,
     launches: W4A16A4PrefillLaunches,
+    prequant_x_q: torch.Tensor | None = None,
+    prequant_x_sf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Route pack (128) -> NVFP4 quant -> A4 FC1 -> A4 FC2 -> FP32-weighted top-k sum.
 
@@ -1498,6 +1537,18 @@ def run_w4a16_a4_prefill(
     from b12x.moe._shared.kernels.w4a16.route_pack import pack_topk_routes_by_expert
 
     tokens = int(a.shape[0])
+    use_prequant = validate_prequant_a4_inputs(
+        tokens=tokens,
+        hidden_size=launches.hidden_size,
+        device=output.device,
+        terms=launches.terms,
+        prequant_x_q=prequant_x_q,
+        prequant_x_sf=prequant_x_sf,
+        forbidden_buffers=(intermediate_cache2, intermediate_cache13, output),
+    )
+    if tokens == 0:
+        return output
+
     routes = tokens * launches.topk
     regions, _ = _carve_layout(launches, tokens)
     raw = intermediate_cache2.view(-1).view(torch.uint8)
@@ -1537,16 +1588,22 @@ def run_w4a16_a4_prefill(
     s13 = prepared.w13_scale.view(torch.uint8)
     s2 = prepared.w2_scale.view(torch.uint8)
     u32 = cutlass.Uint32
-    launches.quant(
-        ptr(cutlass.BFloat16, a),
-        ptr(cutlass.Float32, a1, 4),
-        ptr(u32, x_q),
-        ptr(u32, x_sf, 4),
-        ptr(u32, x_q2),
-        ptr(u32, x_sf2, 4),
-        Int32(tokens),
-        stream,
-    )
+    if use_prequant:
+        x_q = prequant_x_q
+        x_sf = prequant_x_sf
+        x_q2 = x_q
+        x_sf2 = x_sf
+    else:
+        launches.quant(
+            ptr(cutlass.BFloat16, a),
+            ptr(cutlass.Float32, a1, 4),
+            ptr(u32, x_q),
+            ptr(u32, x_sf, 4),
+            ptr(u32, x_q2),
+            ptr(u32, x_sf2, 4),
+            Int32(tokens),
+            stream,
+        )
     launches.fc1(
         ptr(u32, x_q),
         ptr(u32, x_sf, 4),
@@ -1621,4 +1678,5 @@ __all__ = [
     "a4_prefill_supported",
     "compile_w4a16_a4_prefill",
     "run_w4a16_a4_prefill",
+    "run_w4a16_a4_quant",
 ]

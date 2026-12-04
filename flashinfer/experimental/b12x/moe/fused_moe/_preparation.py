@@ -1365,6 +1365,21 @@ class _FusedMoeState:
         weight_views_cache = kwargs.pop("_weight_views_cache", None)
         prequant_a_values = kwargs.pop("prequant_a_values", None)
         prequant_a_scales = kwargs.pop("prequant_a_scales", None)
+        prequant_a4_x_q = kwargs.pop("prequant_a4_x_q", None)
+        prequant_a4_x_sf = kwargs.pop("prequant_a4_x_sf", None)
+        has_prequant_a4 = prequant_a4_x_q is not None or prequant_a4_x_sf is not None
+        if has_prequant_a4 and (prequant_a4_x_q is None or prequant_a4_x_sf is None):
+            raise ValueError(
+                "prequant_a4_x_q and prequant_a4_x_sf must both be provided"
+            )
+        if has_prequant_a4 and (
+            prequant_a_values is not None
+            or prequant_a_scales is not None
+            or kwargs.get("a_scales") is not None
+        ):
+            raise ValueError(
+                "prequant_a4_x_q/prequant_a4_x_sf cannot be combined with MXFP8 prequant inputs"
+            )
         router_logits = kwargs.pop("router_logits", None)
         selected_logits = kwargs.pop("selected_logits", None)
         correction_bias = kwargs.pop("correction_bias", None)
@@ -1437,6 +1452,8 @@ class _FusedMoeState:
             weight_views_cache=weight_views_cache,
             prequant_a_values=prequant_a_values,
             prequant_a_scales=prequant_a_scales,
+            prequant_a4_x_q=prequant_a4_x_q,
+            prequant_a4_x_sf=prequant_a4_x_sf,
             router_logits=router_logits,
             selected_logits=selected_logits,
             correction_bias=correction_bias,
@@ -1452,6 +1469,33 @@ class _FusedMoeState:
         ):
             raise ValueError(
                 "A4 prefill has no compatible prepared launch for this binding"
+            )
+        if has_prequant_a4:
+            if binding.a4_prefill_launches is None:
+                raise ValueError(
+                    "prequantized A4 inputs require an active A4 prefill launch"
+                )
+            from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+                validate_prequant_a4_inputs,
+            )
+
+            target_device = (
+                binding.output.device
+                if binding.output is not None
+                else binding.a.device
+            )
+            validate_prequant_a4_inputs(
+                tokens=int(binding.a.shape[0]),
+                hidden_size=int(binding.a4_prefill_launches.hidden_size),
+                device=target_device,
+                terms=binding.a4_prefill_launches.terms,
+                prequant_x_q=prequant_a4_x_q,
+                prequant_x_sf=prequant_a4_x_sf,
+                forbidden_buffers=(
+                    binding.intermediate_cache2,
+                    binding.intermediate_cache13,
+                    binding.output,
+                ),
             )
         decoder = binding.experts.nvfp4_csf
         if (
