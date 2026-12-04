@@ -165,7 +165,7 @@ def default_config(query, device):
     sm_count = _device_sm_count(device)
     if (
         sm_count is not None
-        and sm_count >= 128
+        and sm_count >= 96
         and _tc_eligible(query)
         and query.max_rows <= 16
         and query.out_features <= 4096
@@ -173,7 +173,15 @@ def default_config(query, device):
         n_blocks = (query.out_features + 15) // 16
         tc_splits = _tc_split_k_candidates(query, device)
         if n_blocks < sm_count // 2 and any(sk > 1 for sk in tc_splits):
-            target_ctas = min(96, sm_count // 2)
+            dram_floor = (
+                96
+                if (
+                    _weight_bytes(query) >= (1 << 20)
+                    and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
+                )
+                else 0
+            )
+            target_ctas = max(min(96, sm_count // 2), dram_floor)
             best_sk = next(
                 (sk for sk in tc_splits if n_blocks * sk >= target_ctas),
                 tc_splits[-1],
@@ -348,9 +356,9 @@ def _parameters(query, device):
         96
         if (
             sm_count is not None
-            and sm_count >= 128
+            and sm_count >= 96
             and weight_bytes >= (1 << 20)
-            and any(n_blocks * sk >= 96 for sk in tc_splits)
+            and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
         )
         else 0
     )
@@ -381,9 +389,13 @@ def _parameters(query, device):
         # TC-GEMV is eligible, hot-L2 benchmarking over-favors cuBLASLt
         # two-kernel split-K which is slower in cold DRAM across 93 layers.
         # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
-        # Similarly, on >=128-SM GPUs, DRAM-bound weights (>=1 MiB) need at
-        # least 96 CTAs to hide GDDR7 latency; hot-L2 tuning otherwise picks
-        # under-occupied split_k (e.g. 48 CTAs for router N=384).
+        # Similarly, on >=96-SM GPUs (e.g. RTX PRO 5000 110 SMs, RTX PRO 6000
+        # 188 SMs), DRAM-bound weights (>=1 MiB) need at least 96 CTAs when
+        # using split-K (`split_k > 1`) to hide GDDR7 latency; hot-L2 tuning
+        # otherwise picks under-occupied split_k (e.g. 42 CTAs for N=336 or
+        # 48 CTAs for N=384). Single-launch `split_k == 1` is exempt because
+        # it avoids split-K partial-reduction overhead (and `cuMemsetD32Async` +
+        # gmem partials when DSMEM is not used).
         efficiency_predicates=(
             lambda choice: (
                 (choice["backend"] != "mma" or _mma_preferred(query))
@@ -406,6 +418,7 @@ def _parameters(query, device):
                 )
                 and not (
                     choice["backend"] == "tc"
+                    and choice["split_k"] > 1
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
                 )
@@ -445,7 +458,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=21,
+    candidate_contract_version=22,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
