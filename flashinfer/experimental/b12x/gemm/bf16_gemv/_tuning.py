@@ -144,24 +144,43 @@ def _prefill_eligible(query):
     )
 
 
+def _device_sm_count(device) -> int | None:
+    if device is None:
+        return None
+    sm_count = getattr(device, "sm_count", None)
+    if sm_count is None:
+        identity = getattr(device, "identity", None)
+        sm_count = getattr(identity, "sm_count", None)
+    if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+        return None
+    return sm_count
+
+
+def _weight_bytes(query) -> int:
+    elem_bytes = 4 if query.weight_dtype == "float32" else 2
+    return query.in_features * query.out_features * elem_bytes
+
+
 def default_config(query, device):
+    sm_count = _device_sm_count(device)
     if (
-        device is not None
-        and device.sm_count >= 128
+        sm_count is not None
+        and sm_count >= 128
         and _tc_eligible(query)
         and query.max_rows <= 16
         and query.out_features <= 4096
     ):
         n_blocks = (query.out_features + 15) // 16
-        if n_blocks < device.sm_count // 2:
-            tc_splits = _tc_split_k_candidates(query)
-            if any(sk > 1 for sk in tc_splits):
-                target_ctas = min(96, device.sm_count // 2)
-                best_sk = next(
-                    (sk for sk in tc_splits if n_blocks * sk >= target_ctas),
-                    tc_splits[-1],
-                )
-                return GemvConfig(backend="tc", split_k=best_sk)
+        tc_splits = _tc_split_k_candidates(query, device)
+        if n_blocks < sm_count // 2 and any(sk > 1 for sk in tc_splits):
+            target_ctas = min(96, sm_count // 2)
+            best_sk = next(
+                (sk for sk in tc_splits if n_blocks * sk >= target_ctas),
+                tc_splits[-1],
+            )
+            return GemvConfig(backend="tc", split_k=best_sk)
+        if 1 in tc_splits and query.max_rows > 8:
+            return GemvConfig(backend="tc", split_k=1)
     if _torch_eligible(query) and query.max_rows > 8:
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64
@@ -189,9 +208,9 @@ def default_config(query, device):
         rows_per_tile == 8
         and query.max_rows <= 8
         and query.out_features >= 16384
-        and device is not None
-        and device.sm_count <= 64
-        and query.out_features // 8 >= device.sm_count
+        and sm_count is not None
+        and sm_count <= 64
+        and query.out_features // 8 >= sm_count
     ):
         block_threads = 256
     return GemvConfig(
@@ -202,11 +221,12 @@ def default_config(query, device):
 def _tc_split_k_candidates(query, device=None):
     from ._tensor_core import TC_SPLIT_K_VALUES, tc_chunk_k
 
+    sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
     max_ctas = (
-        max(96, 2 * int(device.sm_count))
-        if (device is not None and device.sm_count <= 64)
+        max(96, 2 * int(sm_count))
+        if (sm_count is not None and sm_count <= 64)
         else 1024
     )
     cands = []
@@ -321,13 +341,14 @@ def _parameters(query, device):
             and choice["split_k"] == 1
         )
 
+    sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
-    weight_bytes = query.in_features * query.out_features * 2
+    weight_bytes = _weight_bytes(query)
     min_dram_ctas = (
         96
         if (
-            device is not None
-            and device.sm_count >= 128
+            sm_count is not None
+            and sm_count >= 128
             and weight_bytes >= (1 << 20)
             and any(n_blocks * sk >= 96 for sk in tc_splits)
         )
