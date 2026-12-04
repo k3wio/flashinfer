@@ -371,9 +371,7 @@ def sm120_dsmem_auto_requires_single_wave(
         return True
     active_sms = get_active_sm_count(ordinal, stream=stream)
     try:
-        total_sms = int(
-            torch.cuda.get_device_properties(ordinal).multi_processor_count
-        )
+        total_sms = int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
     except Exception:
         return True
     return total_sms <= 0 or active_sms < total_sms
@@ -456,7 +454,10 @@ def sm120_dsmem_auto_enabled(
 def _resolve_cu_function(raw_program: Any):
     """Extract a CUDA driver ``CUfunction`` from a compiled b12x / CuTe program."""
     import cuda.bindings.driver as cuda
+    from b12x._lib.compile_plan import DeferredCuTeKernel
 
+    if isinstance(raw_program, DeferredCuTeKernel):
+        raw_program = raw_program._load()
     executable = getattr(raw_program, "_executable", raw_program)
     # Path 1: disk-cached / serialized CuTe executable exposing (library, kernel_info)
     library = getattr(executable, "library", None)
@@ -515,6 +516,10 @@ def query_cluster_occupancy(
     respected.  Returns ``(0, 0)`` if the driver query fails.
     """
     if _is_offline_compile_worker() or not torch.cuda.is_initialized():
+        return (0, 0)
+    from b12x._lib.compile_plan import planning
+
+    if planning():
         return (0, 0)
     try:
         import cuda.bindings.driver as cuda
@@ -584,11 +589,16 @@ def validate_launcher_dsmem_cluster(
 ) -> bool:
     """Validate compiled DSMEM cluster launch feasibility and optional single-wave residency.
 
-    Returns ``True`` when the launcher has no attached CUDA binary (e.g. CPU
-    unit-test stubs) or when CUDA reports ``potential >= cluster_size`` and
-    ``active_clusters >= (grid_x if require_single_wave else 1)``.
+    Returns ``True`` during compile planning, inside offline compile workers,
+    before CUDA initialization, or when the launcher carries no program
+    dependencies. Otherwise loads any deferred program artifact and queries
+    CUDA cluster occupancy, requiring ``potential >= cluster_size`` and
+    ``active_clusters >= (grid_x if require_single_wave else 1)`` (failing
+    closed with ``False`` if an uncompiled deferred program cannot be loaded).
     """
-    if _is_offline_compile_worker() or not torch.cuda.is_initialized():
+    from b12x._lib.compile_plan import planning
+
+    if _is_offline_compile_worker() or planning() or not torch.cuda.is_initialized():
         return True
     deps = getattr(launcher, "__b12x_dependencies__", None)
     if not deps:
