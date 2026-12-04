@@ -290,4 +290,42 @@ TUNING = TuningContract(
 )
 
 
-__all__ = ["GdnConfig", "GdnQuery", "TUNING"]
+@dataclass(frozen=True)
+class QwenFusedVerifyQuery:
+    """Declarative compile-time geometry of a fused Qwen GDN decode/verify plan."""
+
+    key_heads: int
+    value_heads: int
+    window: int
+    block_v: int
+    max_speculative_tokens: int
+    conv_channel_stride: int
+    conv_position_stride: int
+    null_state_index: int
+    in_place: bool
+    sigmoid_gate: bool
+    conv_weight_dtype: str
+    norm_weight_dtype: str
+    a_log_dtype: str
+    dt_bias_dtype: str
+    state_indices_dtype: str
+    conv_slots_dtype: str
+
+
+def is_qwen_fused_verify_supported(device=None) -> bool:
+    """True when CuTeDSL and SM90+ thread-block clusters are available."""
+    from ..._lib.gating import get_compute_capability, has_cutlass_dsl
+
+    if not has_cutlass_dsl():
+        return False
+    cap = get_compute_capability(device)
+    return cap is not None and cap[0] >= 9
+
+
+__all__ = [
+    "GdnConfig",
+    "GdnQuery",
+    "QwenFusedVerifyQuery",
+    "TUNING",
+    "is_qwen_fused_verify_supported",
+]
