@@ -799,6 +799,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
         )
         a4_prefill = None
         from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+            a4_prefill_block_m,
             a4_prefill_supported,
             compile_w4a16_a4_prefill,
         )
@@ -831,6 +832,16 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 warps=caps.w4a16_a4_prefill_warps,
                 swiglu_limit=core.swiglu_limit,
                 swiglu_clamp_after_silu=core.swiglu_clamp_after_silu,
+                block_m=a4_prefill_block_m(tokens, core.num_topk, core.weight_E),
+                csf_inline_scales=bool(
+                    caps.weight_plan.csf_inline_scales
+                    and caps.decode_config.csf_inline_scales
+                ),
+                max_shared_mem=int(
+                    getattr(
+                        props, "shared_memory_per_block_optin", _DEFAULT_MAX_SHARED_MEM
+                    )
+                ),
             )
             a4_prefill = compile_w4a16_a4_prefill(
                 **a4_args,
@@ -1139,13 +1150,11 @@ def _program_carriers(
                 nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
                 csf_inline_scales=dynamic["csf_inline_scales"],
                 separate_w13_halves=(
-                    _impl._get_activation_kernel_spec(
-                        plan.activation, quant_mode=plan.quant_mode
-                    ).is_gated
-                    and dynamic["n"] % 128 != 0
-                    and (
-                        not caps.weight_plan.csf_inline_scales
-                        or dynamic["n"] % 32 == 16
+                    _impl._nvfp4_uses_separate_w13_halves(
+                        plan.quant_mode,
+                        plan.activation,
+                        dynamic["n"],
+                        csf_inline_scales=caps.weight_plan.csf_inline_scales,
                     )
                     if plan.quant_mode == "nvfp4"
                     else None
@@ -2013,6 +2022,16 @@ def _dynamic_route_plan_payloads(plan, caps):
     if not dynamic["external_route_plan"]:
         return ()
     planned = dynamic["planned_tile_m"]
+    separate_w13_halves = (
+        _impl._nvfp4_uses_separate_w13_halves(
+            plan.quant_mode,
+            plan.activation,
+            dynamic["n"],
+            csf_inline_scales=caps.weight_plan.csf_inline_scales,
+        )
+        if plan.quant_mode == "nvfp4"
+        else None
+    )
     tiles = (
         (
             int(
@@ -2023,6 +2042,7 @@ def _dynamic_route_plan_payloads(plan, caps):
                     num_experts=plan.weight_E,
                     activation=plan.activation,
                     planned_tile_m=planned,
+                    separate_w13_halves=separate_w13_halves,
                 )[0]
             ),
         )

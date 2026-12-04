@@ -411,6 +411,26 @@ def _nvfp4_query(query):
     )
 
 
+def _w4a16_a4_prefill_active(query) -> bool:
+    """Whether W4A16 A4 prefill governs inline-CSF eligibility and row caps."""
+    if query.quant_mode != "w4a16":
+        return False
+    if query.a4_prefill is True:
+        return True
+    if query.a4_prefill is not None or not query.controls.get(
+        "w4a16_a4_prefill_enabled", False
+    ):
+        return False
+    return (
+        query.w4a16_weight_layout == "packed"
+        and query.w4a16_scale_format == "e4m3_k16"
+        and query.activation == "silu"
+        and query.io_dtype == "bfloat16"
+        and query.hidden_size % 256 == 0
+        and query.intermediate_size % 64 == 0
+    )
+
+
 def _csf_inline_eligible(query, config):
     """Only prepared compact CSF payloads expose inline scale candidates."""
     if config.backend == "dynamic" and config.dynamic_tile_m not in {16, 32}:
@@ -429,20 +449,15 @@ def _csf_inline_eligible(query, config):
             and query.intermediate_size % 64 == 0
         )
     if query.csf_inline_scales and config.backend == "w4a16":
+        a4_active = _w4a16_a4_prefill_active(query)
         return bool(
             query.quant_mode == "w4a16"
             and query.source_format in {"modelopt_nvfp4", "fp4_e8m0_k32"}
             and query.w4a16_scale_format in {"e4m3_k16", "e8m0_k32"}
-            and query.hidden_size % 128 == 0
+            and query.hidden_size % (256 if a4_active else 128) == 0
             and query.intermediate_size % 64 == 0
             and query.w4a16_weight_layout == "packed"
-            and (
-                query.a4_prefill is False
-                or (
-                    query.a4_prefill is None
-                    and not query.controls.get("w4a16_a4_prefill_enabled", False)
-                )
-            )
+            and (not a4_active or query.w4a16_scale_format == "e4m3_k16")
         )
     tile = query.controls.get("dynamic_tile_mn")
     return bool(
@@ -873,8 +888,8 @@ def _csf_default_config(query, config, device):
         rows, experts = query.routed_rows, query.num_experts
         if nvfp4:
             if 12 * experts <= rows < 48 * experts:
-                config = replace(config, dynamic_tile_m=32)
-            materialized = replace(config, dynamic_tile_m=128)
+                config = replace(config, dynamic_tile_m=32, route_planner="internal")
+            materialized = replace(config, dynamic_tile_m=128, route_planner="internal")
             if (
                 rows >= 48 * experts
                 and _nvfp4_materialization_eligible(query, materialized)
@@ -883,11 +898,19 @@ def _csf_default_config(query, config, device):
                 config = materialized
         elif query.quant_mode == "w4a8_mx" and config.dynamic_tile_m == 16:
             if rows >= 16 * experts:
-                config = replace(config, dynamic_tile_m=32)
+                planner = (
+                    config.route_planner if query.prequantized_input else "internal"
+                )
+                config = replace(config, dynamic_tile_m=32, route_planner=planner)
     # Expansion amortizes repeated decoding at high expert occupancy; tiny
     # launches and compact N64 kernels retain expansion as their default.
+    # A4 prefill over W4A16 weights uses inline CSF across prefill sizes up to
+    # 128 routed rows/expert.
+    a4_active = _w4a16_a4_prefill_active(query)
     min_tokens = 8 if query.quant_mode == "w4a8_mx" else 16
-    max_rows_per_expert = 32 if query.quant_mode == "w4a8_mx" else 16
+    max_rows_per_expert = (
+        128 if a4_active else (32 if query.quant_mode == "w4a8_mx" else 16)
+    )
     return replace(
         config,
         csf_inline_scales=bool(
@@ -1330,7 +1353,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=78,
+    candidate_contract_version=79,
     knobs=(
         Knob(
             name="backend",

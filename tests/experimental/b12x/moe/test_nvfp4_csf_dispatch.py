@@ -335,3 +335,91 @@ def test_paired_projection_input_quantization_is_a_prepared_choice(
         else:
             with pytest.raises(ValueError, match="fused compact input"):
                 TUNING.configure(query, device=DEVICE, override=fused_override)
+
+
+def test_w4a16_a4_prefill_csf_and_block_m():
+    from b12x.moe._shared.kernels.w4a16.prefill_a4_config import a4_prefill_block_m
+
+    # Qwen3.8 TP2 prefill: E=512, topk=10 -> M<=3276 uses block_m=64, M>=3277 uses 128.
+    assert a4_prefill_block_m(512, 10, 512) == 64
+    assert a4_prefill_block_m(2048, 10, 512) == 64
+    assert a4_prefill_block_m(3276, 10, 512) == 64
+    assert a4_prefill_block_m(3277, 10, 512) == 128
+    assert a4_prefill_block_m(4096, 10, 512) == 128
+
+    for tokens in (512, 2048, 4096):
+        q = replace(
+            _nvfp4_query(),
+            quant_mode="w4a16",
+            quant_modes=("w4a16",),
+            source_format="modelopt_nvfp4",
+            num_experts=512,
+            route_num_experts=512,
+            hidden_size=2560,
+            intermediate_size=320,
+            top_k=10,
+            num_tokens=tokens,
+            routed_rows=tokens * 10,
+            csf_inline_scales=True,
+            a4_prefill=True,
+            weight_layouts=("mma_packed",),
+            w4a16_weight_layout="packed",
+            w4a16_scale_format="e4m3_k16",
+        )
+        cfg = TUNING.configure(q, device=DEVICE, search=False).default
+        assert cfg.backend == "w4a16"
+        assert cfg.csf_inline_scales is True
+
+    # Non-256-aligned hidden_size, non-e4m3_k16, or >128 routed rows/expert disables
+    # a4_prefill inline CSF.
+    q_bad_k = replace(q, hidden_size=2432)
+    assert (
+        TUNING.configure(q_bad_k, device=DEVICE, search=False).default.csf_inline_scales
+        is False
+    )
+    q_bad_sf = replace(q, w4a16_scale_format="e8m0_k32", source_format="fp4_e8m0_k32")
+    assert (
+        TUNING.configure(
+            q_bad_sf, device=DEVICE, search=False
+        ).default.csf_inline_scales
+        is False
+    )
+    q_over_cap = replace(q, num_tokens=6554, routed_rows=65540)
+    assert (
+        TUNING.configure(
+            q_over_cap, device=DEVICE, search=False
+        ).default.csf_inline_scales
+        is False
+    )
+    # Optional A4 prefill (a4_prefill=None with w4a16_a4_prefill_enabled=True)
+    # must not disable standard W4A16 inline CSF on non-A4 shapes.
+    opt_controls = FrozenMapping({"w4a16_a4_prefill_enabled": True})
+    q_opt_bad_k = replace(
+        q,
+        num_tokens=64,
+        routed_rows=640,
+        a4_prefill=None,
+        hidden_size=2432,
+        controls=opt_controls,
+    )
+    assert (
+        TUNING.configure(
+            q_opt_bad_k, device=DEVICE, search=False
+        ).default.csf_inline_scales
+        is True
+    )
+    q_opt_bad_sf = replace(
+        q,
+        num_tokens=64,
+        routed_rows=640,
+        a4_prefill=None,
+        w4a16_scale_format="e8m0_k32",
+        source_format="fp4_e8m0_k32",
+        controls=opt_controls,
+    )
+    assert (
+        TUNING.configure(
+            q_opt_bad_sf, device=DEVICE, search=False
+        ).default.csf_inline_scales
+        is True
+    )

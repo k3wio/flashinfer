@@ -1768,6 +1768,458 @@ def test_prequant_a4_shard_quant_and_moe_parity(tokens, split, tmp_path):
     assert not moe.supports_prequant_a4(plan_t1, tokens)
 
 
+@pytest.mark.parametrize("intermediate_size", [256, 320])
+@pytest.mark.parametrize("terms", [1, 2])
+@pytest.mark.parametrize("fast_math", [False, True])
+def test_a4_prefill_block_m64_matches_block_m128_bit_exact(
+    intermediate_size, terms, fast_math
+):
+    """block_m=64 (2 CTAs/SM, 8-warp FC1 store, dead odd-slot MMA skip on I=320)
+    matches block_m=128 bit-exact across I in {256, 320}, terms in {1, 2}, and fast_math.
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+        a4_prefill_scratch_bytes,
+        compile_w4a16_a4_prefill,
+        run_w4a16_a4_prefill,
+    )
+
+    tokens = 131
+    case = _make_case(57, intermediate_size=intermediate_size)
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g, csf=False)
+    prepared = experts._impl.representation.value
+    x, ids, wts = _inputs(tokens, 58)
+    props = torch.cuda.get_device_properties(device)
+    sms = int(props.multi_processor_count)
+    ordinal = device.index if device.index is not None else torch.cuda.current_device()
+    max_smem = int(getattr(props, "shared_memory_per_block_optin", 101376))
+
+    launches_64 = compile_w4a16_a4_prefill(
+        tokens=tokens,
+        topk=TOPK,
+        hidden_size=H,
+        intermediate_size=intermediate_size,
+        num_experts=E,
+        sms=sms,
+        ordinal=ordinal,
+        fast_math=fast_math,
+        terms=terms,
+        block_m=64,
+        csf_inline_scales=False,
+        max_shared_mem=max_smem,
+    )
+    launches_128 = compile_w4a16_a4_prefill(
+        tokens=tokens,
+        topk=TOPK,
+        hidden_size=H,
+        intermediate_size=intermediate_size,
+        num_experts=E,
+        sms=sms,
+        ordinal=ordinal,
+        fast_math=fast_math,
+        terms=terms,
+        block_m=128,
+        csf_inline_scales=False,
+        max_shared_mem=max_smem,
+    )
+    assert launches_64.block_m == 64
+    assert launches_128.block_m == 128
+    if terms == 1:
+        assert launches_64.grid == sms * 2
+    assert launches_128.grid == sms
+
+    cache13 = torch.empty(tokens * TOPK * H, dtype=torch.bfloat16, device=device)
+    scratch_bytes = max(
+        a4_prefill_scratch_bytes(
+            tokens=tokens,
+            topk=TOPK,
+            hidden_size=H,
+            intermediate_size=intermediate_size,
+            num_experts=E,
+            terms=terms,
+            block_m=64,
+        ),
+        a4_prefill_scratch_bytes(
+            tokens=tokens,
+            topk=TOPK,
+            hidden_size=H,
+            intermediate_size=intermediate_size,
+            num_experts=E,
+            terms=terms,
+            block_m=128,
+        ),
+    )
+    cache2 = torch.empty(scratch_bytes, dtype=torch.uint8, device=device)
+    out_64 = torch.empty_like(x)
+    out_128 = torch.empty_like(x)
+
+    cache13.view(torch.uint8).fill_(0x7F)
+    cache2.fill_(0x7F)
+    out_64.fill_(float("nan"))
+    run_w4a16_a4_prefill(
+        x,
+        prepared,
+        wts,
+        ids,
+        a1_gscale=a1g,
+        a2_gscale=a2g,
+        intermediate_cache13=cache13,
+        intermediate_cache2=cache2,
+        output=out_64,
+        launches=launches_64,
+    )
+    cache13.view(torch.uint8).fill_(0x7F)
+    cache2.fill_(0x7F)
+    out_128.fill_(float("nan"))
+    run_w4a16_a4_prefill(
+        x,
+        prepared,
+        wts,
+        ids,
+        a1_gscale=a1g,
+        a2_gscale=a2g,
+        intermediate_cache13=cache13,
+        intermediate_cache2=cache2,
+        output=out_128,
+        launches=launches_128,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_64).all() and torch.count_nonzero(out_64)
+    assert torch.equal(out_64, out_128)
+
+
+@pytest.mark.parametrize("capacity,expected_block_m", [(256, 64), (320, 128)])
+def test_a4_prefill_inline_csf_i320_prequant_and_fail_closed(
+    capacity, expected_block_m, monkeypatch, tmp_path
+):
+    """Inline CSF + I=320 half-slab + block_m in {64, 128} matches dense bit-exact
+    on both standard and prequantized A4 prefill, preserves the inline contract
+    regardless of scales_expanded, and fails closed on scale-mode mismatches.
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe._impl import b12x_moe_fp4
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    intermediate_size = 320
+    tokens = 131
+    case = _make_case(67, intermediate_size=intermediate_size)
+    case["plan"] = moe.plan_weights(
+        source=case["plan"].source,
+        activation=replace(case["plan"].activation, a4_prefill=True),
+        geometry=case["plan"].geometry,
+    )
+    a1g, a2g = _scales(case)
+    dense_experts = _prepare(case, a1g, a2g, csf=False)
+    csf_experts = _prepare(case, a1g, a2g, csf=True)
+    x, ids, wts = _inputs(tokens, 68)
+
+    plan_dense = moe.plan_execution(
+        experts=dense_experts,
+        capacity=moe.ExecutionCapacity(max_tokens=capacity, top_k=TOPK),
+        routing=moe.RoutingSpec(deterministic_output=True),
+        invocation={"fast_math": True, "a4_prefill": True, "a4_prefill_terms": 1},
+    )
+    plan_csf = moe.plan_execution(
+        experts=csf_experts,
+        capacity=moe.ExecutionCapacity(max_tokens=capacity, top_k=TOPK),
+        routing=moe.RoutingSpec(deterministic_output=True),
+        invocation={"fast_math": True, "a4_prefill": True, "a4_prefill_terms": 1},
+    )
+
+    def make_prepare():
+        def _prep(state):
+            sc = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=device)
+                for s in state.scratch.scratch_specs()
+            )
+            out = torch.empty_like(x)
+            b = state.bind(
+                a=x,
+                topk_ids=ids,
+                topk_weights=wts,
+                output=out,
+                scratch=sc,
+                input_scales_static=True,
+                a4_prefill=True,
+            )
+            return PreparedCall(run=lambda: state.run(b), output=out, owners=(sc, b))
+
+        return _prep
+
+    def reject_expansion(*args, **kwargs):
+        raise AssertionError(
+            "Inline CSF A4 prefill must not invoke CSF scale expansion"
+        )
+
+    monkeypatch.setattr(Nvfp4CsfDecoder, "decode", reject_expansion)
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1, cache_dir=tmp_path
+    ) as session:
+        session.prepare(
+            (
+                plan_dense.request(name="dense", prepare_call=make_prepare()),
+                plan_csf.request(name="csf", prepare_call=make_prepare()),
+            )
+        )
+        csf_state = plan_csf._prepared.state
+        csf_launches = csf_state.w4a16_launches.a4_prefill
+        assert csf_launches is not None
+        assert csf_launches.block_m == expected_block_m
+        assert csf_launches.csf_inline_scales is True
+        assert moe.supports_prequant_a4(plan_csf, tokens)
+        assert not moe.uses_expanded_nvfp4_scales(
+            plan_csf, num_tokens=tokens, a4_prefill=True, scales_expanded=False
+        )
+        assert not moe.uses_expanded_nvfp4_scales(
+            plan_csf, num_tokens=tokens, a4_prefill=True, scales_expanded=True
+        )
+
+        # Inline plans remain inline regardless of scales_expanded (api.py contract).
+        sc_check = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=device)
+            for s in plan_csf.scratch_specs()
+        )
+        out_expanded_flag = torch.empty_like(x)
+        expanded_flag_binding = csf_state.bind(
+            a=x,
+            topk_ids=ids,
+            topk_weights=wts,
+            output=out_expanded_flag,
+            scratch=sc_check,
+            input_scales_static=True,
+            a4_prefill=True,
+            scales_expanded=True,
+        )
+        assert expanded_flag_binding.a4_prefill_launches is csf_launches
+
+        packed_csf = csf_experts._impl.representation.value
+        for buf in (packed_csf.w13_scale, packed_csf.w2_scale):
+            buf.view(torch.uint8).fill_(0x7F)
+
+        sc_dense = torch.empty(
+            plan_dense.scratch_specs()[0].nbytes, dtype=torch.uint8, device=device
+        )
+        sc_csf = torch.empty(
+            plan_csf.scratch_specs()[0].nbytes, dtype=torch.uint8, device=device
+        )
+        out_dense = torch.empty_like(x)
+        out_csf = torch.empty_like(x)
+        out_pre = torch.empty_like(x)
+        out_pre_expanded = torch.empty_like(x)
+        xq = torch.empty((tokens, H // 8), dtype=torch.int32, device=device)
+        xsf = torch.empty((tokens, H // 64), dtype=torch.int32, device=device)
+
+        moe.prepared_moe_out(
+            x,
+            wts,
+            ids,
+            out_dense,
+            sc_dense,
+            [],
+            [],
+            plan_dense.handle,
+            True,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+            True,
+        )
+        moe.prepared_moe_out(
+            x,
+            wts,
+            ids,
+            out_csf,
+            sc_csf,
+            [],
+            [],
+            plan_csf.handle,
+            True,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+            True,
+        )
+        csf_state.run(expanded_flag_binding)
+        moe.prepared_moe_a4_quant_out(x, xq, xsf, plan_csf.handle)
+        moe.prepared_moe_a4_prequant_out(
+            xq,
+            xsf,
+            wts,
+            ids,
+            out_pre,
+            sc_csf,
+            [],
+            [],
+            plan_csf.handle,
+            True,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+        )
+        moe.prepared_moe_a4_prequant_out(
+            xq,
+            xsf,
+            wts,
+            ids,
+            out_pre_expanded,
+            sc_csf,
+            [],
+            [],
+            plan_csf.handle,
+            True,
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out_csf).all() and torch.count_nonzero(out_csf)
+        assert torch.equal(out_csf, out_dense)
+        assert torch.equal(out_expanded_flag, out_dense)
+        assert torch.equal(out_pre, out_dense)
+        assert torch.equal(out_pre_expanded, out_dense)
+        for buf in (packed_csf.w13_scale, packed_csf.w2_scale):
+            assert torch.all(buf.view(torch.uint8) == 0x7F)
+
+        # Fail-closed inline-vs-expanded CSF guards in b12x_moe_fp4.
+        bad_inline_binding = replace(
+            expanded_flag_binding,
+            a4_prefill_launches=replace(csf_launches, csf_inline_scales=False),
+        )
+        with pytest.raises(RuntimeError, match="expanded-scale launch received"):
+            b12x_moe_fp4(binding=bad_inline_binding)
+
+        dense_state = plan_dense._prepared.state
+        dense_launches = dense_state.w4a16_launches.a4_prefill
+        dense_binding = dense_state.bind(
+            a=x,
+            topk_ids=ids,
+            topk_weights=wts,
+            output=out_dense,
+            scratch=(sc_dense,),
+            input_scales_static=True,
+            a4_prefill=True,
+        )
+        bad_dense_binding = replace(
+            dense_binding,
+            a4_prefill_launches=replace(dense_launches, csf_inline_scales=True),
+        )
+        with pytest.raises(RuntimeError, match="without compressed scale storage"):
+            b12x_moe_fp4(binding=bad_dense_binding)
+
+        # Invalid prequant A4 inputs on an expanded-CSF binding must raise ValueError
+        # before experts.nvfp4_csf.decode is invoked.
+        expanded_plan = replace(
+            expanded_flag_binding.execution_plan,
+            decode_config=replace(
+                expanded_flag_binding.execution_plan.decode_config,
+                csf_inline_scales=False,
+            ),
+        )
+        bad_prequant_before_decode = replace(
+            expanded_flag_binding,
+            execution_plan=expanded_plan,
+            scales_expanded=False,
+            a4_prefill_launches=replace(csf_launches, csf_inline_scales=False),
+            prequant_a4_x_q=xq[:, :-1].contiguous(),
+            prequant_a4_x_sf=xsf,
+        )
+        with pytest.raises(ValueError, match="prequant_x_q must be contiguous"):
+            b12x_moe_fp4(binding=bad_prequant_before_decode)
+        for buf in (packed_csf.w13_scale, packed_csf.w2_scale):
+            assert torch.all(buf.view(torch.uint8) == 0x7F)
+
+
+def test_a4_prefill_ctor_and_low_smem_validation():
+    """A4PackedPrefillGemm constructor rejects invalid tile/occupancy settings and
+    compile_w4a16_a4_prefill falls back to min_blocks_per_mp=1 under tight SMEM.
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+        A4PackedPrefillGemm,
+        compile_w4a16_a4_prefill,
+    )
+
+    with pytest.raises(ValueError, match="block_m must be 64 or 128"):
+        A4PackedPrefillGemm(
+            phase="fc1", hidden_size=H, intermediate_size=I, top_k=TOPK, block_m=32
+        )
+    with pytest.raises(ValueError, match="positive num_experts"):
+        A4PackedPrefillGemm(
+            phase="fc1",
+            hidden_size=H,
+            intermediate_size=I,
+            top_k=TOPK,
+            csf_inline_scales=True,
+            num_experts=0,
+        )
+    with pytest.raises(ValueError, match="warps must be 8 or 16"):
+        A4PackedPrefillGemm(
+            phase="fc1", hidden_size=H, intermediate_size=I, top_k=TOPK, warps=4
+        )
+    with pytest.raises(ValueError, match="min_blocks_per_mp must be >= 1"):
+        A4PackedPrefillGemm(
+            phase="fc1",
+            hidden_size=H,
+            intermediate_size=I,
+            top_k=TOPK,
+            min_blocks_per_mp=0,
+        )
+
+    device = require_b12x()
+    props = torch.cuda.get_device_properties(device)
+    sms = int(props.multi_processor_count)
+    ordinal = device.index if device.index is not None else torch.cuda.current_device()
+    with pytest.raises(ValueError, match="min_blocks_per_mp must be >= 1"):
+        compile_w4a16_a4_prefill(
+            tokens=128,
+            topk=TOPK,
+            hidden_size=H,
+            intermediate_size=I,
+            num_experts=E,
+            sms=sms,
+            ordinal=ordinal,
+            fast_math=True,
+            block_m=64,
+            min_blocks_per_mp=0,
+        )
+    low_smem_launches = compile_w4a16_a4_prefill(
+        tokens=128,
+        topk=TOPK,
+        hidden_size=H,
+        intermediate_size=I,
+        num_experts=E,
+        sms=sms,
+        ordinal=ordinal,
+        fast_math=True,
+        terms=1,
+        block_m=64,
+        max_shared_mem=65536,
+    )
+    assert low_smem_launches.block_m == 64
+    assert low_smem_launches.grid == sms
+
+
 def test_declared_query_supports_prequant_a4_allows_zero_route_num_experts():
     """Separate-router models populate ExecutionCapacity.route_num_experts == 0
     when no expert-map remapping is active; _declared_query_supports_prequant_a4

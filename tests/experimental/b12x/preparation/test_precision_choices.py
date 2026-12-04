@@ -244,10 +244,26 @@ def test_csf_inline_candidates_follow_declared_precision(rows, capability):
         keys.append(encoded)
         candidates = [c for _, c in TUNING.eligible_plan(declared, DEVICE).candidates]
         assert candidates
-        expected_inline = choice is False or (choice is None and not capability)
-        assert {c.csf_inline_scales for c in candidates} == (
-            {False, True} if expected_inline else {False}
+        # H=6144 (% 256 == 0) with e4m3_k16 supports inline CSF on both A16 and A4 prefill.
+        assert {c.csf_inline_scales for c in candidates} == {False, True}
+        # Non-256-aligned H or e8m0_k32 disables inline CSF only when A4 prefill
+        # is explicitly requested; optional A4 (choice is None) falls back to
+        # standard W4A16 inline CSF on shapes A4 prefill does not compile.
+        expected_restricted = {False} if choice is True else {False, True}
+        bad_h = replace(declared, hidden_size=6016)
+        assert {
+            c.csf_inline_scales
+            for _, c in TUNING.eligible_plan(bad_h, DEVICE).candidates
+        } == expected_restricted
+        bad_sf = replace(
+            declared,
+            source_format="fp4_e8m0_k32",
+            w4a16_scale_format="e8m0_k32",
         )
+        assert {
+            c.csf_inline_scales
+            for _, c in TUNING.eligible_plan(bad_sf, DEVICE).candidates
+        } == expected_restricted
     assert keys[0] != keys[1] != keys[2]
 
 
