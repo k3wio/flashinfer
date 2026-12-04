@@ -13,7 +13,7 @@ from b12x.gemm.bf16_gemv._tuning import (
     TUNING,
     _tc_split_k_candidates,
 )
-from b12x.preparation import DeviceIdentity
+from b12x.preparation import DetectedDevice, DeviceIdentity
 
 
 def query(**changes):
@@ -254,3 +254,92 @@ def test_large_n_prefill_exposes_tk128_tiles_and_validates_prefill_tile():
             GemvConfig(backend="prefill", prefill_tile=_PREFILL_TK128_TILES[0]),
             gb10,
         )
+
+
+def test_device_sm_count_accepts_detected_device_and_partial_stubs():
+    import torch
+    from b12x.gemm.bf16_gemv._tuning import _device_sm_count
+
+    pro6000_id = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    detected = DetectedDevice(0, pro6000_id)
+    stub = SimpleNamespace(compute_capability=(12, 0))
+    torch_dev = torch.device("cuda:0")
+    q = replace(
+        query(),
+        max_rows=8,
+        in_features=10240,
+        out_features=336,
+        autotune_effort="default",
+    )
+    assert _device_sm_count(pro6000_id) == 188
+    assert _device_sm_count(detected) == 188
+    assert TUNING.default_config(q, detected) == TUNING.default_config(q, pro6000_id)
+    assert {c for _, c in TUNING.choices(q, detected)} == {
+        c for _, c in TUNING.choices(q, pro6000_id)
+    }
+
+    q_wide = replace(
+        query(),
+        max_rows=8,
+        in_features=5120,
+        out_features=32320,
+        output_dtype="float32",
+        autotune_effort="default",
+    )
+    q_tc_mid = replace(
+        query(),
+        max_rows=12,
+        in_features=5120,
+        out_features=384,
+        autotune_effort="default",
+    )
+    invalid_devices = (
+        stub,
+        torch_dev,
+        SimpleNamespace(sm_count=0),
+        SimpleNamespace(sm_count=-1),
+        SimpleNamespace(sm_count=False),
+        SimpleNamespace(sm_count=True),
+        SimpleNamespace(sm_count="110"),
+        SimpleNamespace(identity=SimpleNamespace(sm_count=0)),
+        SimpleNamespace(identity=SimpleNamespace(sm_count="110")),
+    )
+    for bad_dev in invalid_devices:
+        assert _device_sm_count(bad_dev) is None
+        for probe in (q, q_wide):
+            dev_default = TUNING.default_config(probe, bad_dev)
+            dev_selected = {c for _, c in TUNING.choices(probe, bad_dev)}
+            assert dev_default == TUNING.default_config(probe, None)
+            assert dev_selected == {c for _, c in TUNING.choices(probe, None)}
+            assert dev_default in dev_selected
+        assert _tc_split_k_candidates(q_tc_mid, bad_dev) == _tc_split_k_candidates(
+            q_tc_mid, None
+        )
+
+
+def test_high_sm_wide_n_default_stays_in_choices_and_effort_off():
+    from b12x.gemm.bf16_gemv._tuning import _weight_bytes
+
+    pro6000 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    for n in (1536, 2048, 4096):
+        for rows in (9, 12, 16):
+            q = replace(
+                query(),
+                max_rows=rows,
+                in_features=2560,
+                out_features=n,
+                autotune_effort="default",
+            )
+            default = TUNING.default_config(q, pro6000)
+            selected = {c for _, c in TUNING.choices(q, pro6000)}
+            assert default == GemvConfig(backend="tc", split_k=1)
+            assert default in selected
+            off_selected = {
+                c for _, c in TUNING.choices(replace(q, autotune_effort="off"), pro6000)
+            }
+            assert off_selected == {default}
+
+    q_fp32 = replace(query(), in_features=512, out_features=512, weight_dtype="float32")
+    assert _weight_bytes(q_fp32) == 512 * 512 * 4
+    q_bf16 = replace(q_fp32, weight_dtype="bfloat16")
+    assert _weight_bytes(q_bf16) == 512 * 512 * 2
