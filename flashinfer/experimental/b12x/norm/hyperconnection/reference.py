@@ -95,6 +95,7 @@ def combine_norm(
     *,
     streams: int,
     eps: float,
+    zero_centered: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Combine, round, then normalize using the rounded multi-stream state."""
     combined = combine(
@@ -108,8 +109,78 @@ def combine_norm(
         next_norm_weight,
         streams=streams,
         eps=eps,
+        zero_centered=zero_centered,
     )
     return combined, normalized
+
+
+def fused_allreduce_combine_norm(
+    rank_partials: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    state: torch.Tensor,
+    injection_logits: torch.Tensor,
+    next_norm_weight: torch.Tensor | None = None,
+    *,
+    streams: int = 4,
+    eps: float = 1e-6,
+    zero_centered: bool = True,
+    emit_norm: bool = True,
+    rank_addends: list[torch.Tensor] | tuple[torch.Tensor, ...] | None = None,
+    steering_basis: torch.Tensor | None = None,
+    steering_token_scale: torch.Tensor | None = None,
+    steering_strength: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """PyTorch oracle for fused rank-order AllReduce + optional steering + GR Combine/Norm."""
+    if not rank_partials:
+        raise ValueError("rank_partials must be non-empty")
+    if rank_addends is not None and len(rank_addends) != len(rank_partials):
+        raise ValueError("rank_addends length must match rank_partials")
+    acc = None
+    for idx, partial in enumerate(rank_partials):
+        value = partial.to(torch.bfloat16)
+        if rank_addends is not None:
+            value = (value + rank_addends[idx].to(torch.bfloat16)).to(torch.bfloat16)
+        acc = value.float() if acc is None else (acc + value.float())
+    reduced = acc.to(torch.bfloat16)
+
+    if (
+        steering_basis is not None
+        and steering_token_scale is not None
+        and float(steering_strength) != 0.0
+    ):
+        if steering_basis.shape != (2, reduced.shape[1]):
+            raise ValueError(
+                f"steering_basis must have shape (2, {reduced.shape[1]}), got {tuple(steering_basis.shape)}"
+            )
+        eff_scale = steering_token_scale.reshape(-1).float() * float(steering_strength)
+        active = eff_scale != 0.0
+        if bool(active.any().item()):
+            basis_f = steering_basis.float()
+            y_f = reduced.float()
+            dot0 = (y_f * basis_f[0]).sum(dim=-1, keepdim=True)
+            dot1 = (y_f * basis_f[1]).sum(dim=-1, keepdim=True)
+            steered = (
+                y_f
+                - (eff_scale[:, None] * dot0) * basis_f[0]
+                - (eff_scale[:, None] * dot1) * basis_f[1]
+            ).to(torch.bfloat16)
+            reduced = torch.where(active[:, None], steered, reduced)
+
+    if not emit_norm:
+        return (
+            combine(state, reduced, injection_logits, streams=streams),
+            None,
+        )
+    if next_norm_weight is None:
+        raise ValueError("emit_norm=True requires next_norm_weight")
+    return combine_norm(
+        state,
+        reduced,
+        injection_logits,
+        next_norm_weight,
+        streams=streams,
+        eps=eps,
+        zero_centered=zero_centered,
+    )
 
 
 __all__ = [
@@ -118,4 +189,5 @@ __all__ = [
     "gate_mean",
     "combine",
     "combine_norm",
+    "fused_allreduce_combine_norm",
 ]

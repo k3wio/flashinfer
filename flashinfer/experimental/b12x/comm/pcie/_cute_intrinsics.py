@@ -422,7 +422,7 @@ def pack_f32x2_to_f16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint3
 
 @dsl_user_op
 def pack_f32x2_to_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
-    """Match two scalar ``__float2bfloat16`` conversions without saturation."""
+    """Convert two f32 values to packed bf16x2 (lo in low 16b, hi in high 16b)."""
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -430,14 +430,7 @@ def pack_f32x2_to_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint
                 Float32(lo).ir_value(loc=loc, ip=ip),
                 Float32(hi).ir_value(loc=loc, ip=ip),
             ],
-            """
-            {
-                .reg .b16 blo, bhi;
-                cvt.rn.bf16.f32 blo, $1;
-                cvt.rn.bf16.f32 bhi, $2;
-                mov.b32 $0, {blo, bhi};
-            }
-            """,
+            "cvt.rn.bf16x2.f32 $0, $2, $1;",
             "=r,f,f",
             has_side_effects=False,
             is_align_stack=False,

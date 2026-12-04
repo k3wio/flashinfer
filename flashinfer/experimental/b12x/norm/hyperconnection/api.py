@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from b12x.preparation import Plan
@@ -9,10 +11,79 @@ from b12x.preparation.types import require_prepared
 from ..._lib.gating import has_cutlass_dsl, has_triton
 from . import reference
 from . import _kernels
+from ._allreduce_support import (
+    GR_ALLREDUCE_CLUSTER_SIZES,
+    GR_ALLREDUCE_MAX_TOKENS,
+    GR_ALLREDUCE_STREAMS,
+    GR_ALLREDUCE_WORLD_SIZES,
+    supports_fused_allreduce_combine_norm,
+)
 from ._impl import HyperConnectionBinding as Binding
 from ._impl import HyperConnectionCaps as Caps
 from ._preparation import plan_hyperconnection as plan
 from ._tuning import HyperConnectionConfig, HyperConnectionQuery
+
+if TYPE_CHECKING:
+    from ._allreduce_combine_norm import ClusterGrAllReduceCombineNorm
+
+
+def compile_fused_allreduce_combine_norm(
+    ordinal: int,
+    hidden: int,
+    world_size: int,
+    rank: int,
+    norm_eps: float,
+    norm_dtype: torch.dtype,
+    *,
+    streams: int = GR_ALLREDUCE_STREAMS,
+    zero_centered: bool = False,
+    emit_norm: bool = True,
+    has_addend: bool = False,
+    has_steering: bool = False,
+    cluster_size: int | None = None,
+    device_slot_selection: bool = True,
+    slot_bias: int = 0,
+    release_dependents: bool = False,
+    transport: str = "auto",
+):
+    from ._allreduce_combine_norm import (
+        compile_fused_allreduce_combine_norm as _compile_impl,
+    )
+
+    return _compile_impl(
+        ordinal,
+        hidden,
+        world_size,
+        rank,
+        norm_eps,
+        norm_dtype,
+        streams=streams,
+        zero_centered=zero_centered,
+        emit_norm=emit_norm,
+        has_addend=has_addend,
+        has_steering=has_steering,
+        cluster_size=cluster_size,
+        device_slot_selection=device_slot_selection,
+        slot_bias=slot_bias,
+        release_dependents=release_dependents,
+        transport=transport,
+    )
+
+
+def oneshot_channel_sentinel_params(channel, *, capturing: bool = False):
+    from ._allreduce_combine_norm import (
+        oneshot_channel_sentinel_params as _sentinel_impl,
+    )
+
+    return _sentinel_impl(channel, capturing=capturing)
+
+
+def __getattr__(name: str):
+    if name == "ClusterGrAllReduceCombineNorm":
+        from ._allreduce_combine_norm import ClusterGrAllReduceCombineNorm
+
+        return ClusterGrAllReduceCombineNorm
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def bind(plan: Plan, **kwargs) -> Binding:
@@ -197,6 +268,14 @@ __all__ = [
     "run_relu2",
     "run_add",
     "run_sigmoid",
+    "GR_ALLREDUCE_CLUSTER_SIZES",
+    "GR_ALLREDUCE_MAX_TOKENS",
+    "GR_ALLREDUCE_STREAMS",
+    "GR_ALLREDUCE_WORLD_SIZES",
+    "ClusterGrAllReduceCombineNorm",
+    "compile_fused_allreduce_combine_norm",
+    "oneshot_channel_sentinel_params",
+    "supports_fused_allreduce_combine_norm",
     "reference",
     "is_supported",
 ]
