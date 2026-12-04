@@ -13,7 +13,7 @@ from b12x.gemm.bf16_gemv._tuning import (
     TUNING,
     _tc_split_k_candidates,
 )
-from b12x.preparation import DeviceIdentity
+from b12x.preparation import DetectedDevice, DeviceIdentity
 
 
 def query(**changes):
@@ -128,7 +128,6 @@ def test_audit_restores_small_projection_backends_and_preserves_pins():
                 "source_aligned",
                 "weight_contiguous",
                 "weight_aligned",
-                "output_contiguous",
             )
         ],
     ],
@@ -140,6 +139,19 @@ def test_audit_keeps_backend_support_mandatory(backend, changes, output_dtype):
     with pytest.raises(ValueError, match="ineligible"):
         TUNING.validate_config(q, config, None)
     assert config not in choices(q)
+
+
+def test_tc_accepts_strided_unit_col_output():
+    q = replace(
+        query(),
+        max_rows=8,
+        out_features=320,
+        in_features=10240,
+        output_contiguous=False,
+    )
+    cfg = GemvConfig(backend="tc", split_k=4)
+    TUNING.validate_config(q, cfg, None)
+    assert cfg in choices(q)
 
 
 @pytest.mark.parametrize("n", [240, 304, 368, 432, 496])
@@ -254,3 +266,177 @@ def test_large_n_prefill_exposes_tk128_tiles_and_validates_prefill_tile():
             GemvConfig(backend="prefill", prefill_tile=_PREFILL_TK128_TILES[0]),
             gb10,
         )
+
+
+def test_sm120_110sm_dram_bound_decode_split_k_floor_exempts_sk1_and_keeps_simt():
+    pro5000 = DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell")
+    pro6000 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    for n, k, expect_sk1 in ((336, 10240, False), (512, 2560, True), (1024, 512, True)):
+        n_blocks = (n + 15) // 16
+        for rows in (1, 3, 6, 8, 12, 16, 32):
+            q = replace(
+                query(),
+                max_rows=rows,
+                in_features=k,
+                out_features=n,
+                autotune_effort="default",
+            )
+            default = TUNING.default_config(q, pro5000)
+            selected = {cfg for _, cfg in TUNING.choices(q, pro5000)}
+            assert default in selected
+            assert {
+                cfg
+                for _, cfg in TUNING.choices(replace(q, autotune_effort="off"), pro5000)
+            } == {default}
+            tc_selected = {cfg for cfg in selected if cfg.backend == "tc"}
+            assert tc_selected
+            assert any(cfg.split_k == 1 for cfg in tc_selected) is expect_sk1
+            # All split_k > 1 TC candidates on 110-SM DRAM-bound shapes satisfy the 96-CTA floor
+            # (or SM120 DSMEM-eligible sk in (2, 4) with >= 64 CTAs); split_k == 1 is exempt.
+            assert all(
+                cfg.split_k == 1
+                or n_blocks * cfg.split_k >= 96
+                or (cfg.split_k in (2, 4) and n_blocks * cfg.split_k >= 64)
+                for cfg in tc_selected
+            )
+            # SIMT stays unpruned (beats split-K TC on shapes like 384x5120 M=6,8).
+            assert any(cfg.backend == "simt" for cfg in selected)
+            audit_selected = {
+                cfg
+                for _, cfg in TUNING.choices(
+                    replace(q, autotune_effort="audit"), pro5000
+                )
+            }
+            assert selected <= audit_selected
+            gb10_selected = {cfg for _, cfg in TUNING.choices(q, gb10)}
+            assert any(cfg.backend == "simt" for cfg in gb10_selected)
+
+    # DetectedDevice and partial stubs without .sm_count work cleanly.
+    detected = DetectedDevice(0, pro6000)
+    stub = SimpleNamespace(compute_capability=(12, 0))
+    q_det = replace(query(), max_rows=8, in_features=10240, out_features=336)
+    assert TUNING.default_config(q_det, detected) == TUNING.default_config(
+        q_det, pro6000
+    )
+    assert TUNING.default_config(q_det, stub) in {
+        cfg for _, cfg in TUNING.choices(q_det, stub)
+    }
+
+    # High-SM wide-N default stays in choices for 9 <= max_rows <= 16.
+    for n in (1536, 2048, 4096):
+        q_wide = replace(query(), max_rows=12, in_features=2560, out_features=n)
+        default = TUNING.default_config(q_wide, pro6000)
+        assert default == GemvConfig(backend="tc", split_k=1)
+        assert default in {cfg for _, cfg in TUNING.choices(q_wide, pro6000)}
+
+
+def test_sm120_high_sm_dram_default_always_in_choices_on_edge_cases(monkeypatch):
+    from b12x.gemm.bf16_gemv import _tuning as gemv_tuning
+
+    pro5000 = DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell")
+    pro6000 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    # 1. Non-TC-eligible DRAM-bound shape (bias_dtype='bfloat16', K=5120, N=384/512, M=1..8)
+    for dev in (pro5000, pro6000):
+        for n in (384, 512):
+            for rows in (1, 4, 5, 8):
+                q = replace(
+                    query(),
+                    max_rows=rows,
+                    in_features=5120,
+                    out_features=n,
+                    bias_dtype="bfloat16",
+                    autotune_effort="default",
+                )
+                default = TUNING.default_config(q, dev)
+                selected = {cfg for _, cfg in TUNING.choices(q, dev)}
+                assert default in selected
+
+    # 2. TC-eligible M=17..32 when torch backend is unavailable
+    monkeypatch.setattr(gemv_tuning, "_torch_eligible", lambda _q: False)
+    for dev in (pro5000, pro6000):
+        for rows in (17, 24, 32):
+            q = replace(
+                query(),
+                max_rows=rows,
+                in_features=10240,
+                out_features=336,
+                output_dtype="float32",
+                autotune_effort="default",
+            )
+            default = TUNING.default_config(q, dev)
+            selected = {cfg for _, cfg in TUNING.choices(q, dev)}
+            assert default.backend == "tc"
+            assert default in selected
+
+
+def test_consumer_pdl_and_epilogue_scaled_silu_validation_and_gating():
+    pro5000 = DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell")
+    q = replace(
+        query(),
+        max_rows=8,
+        in_features=10240,
+        out_features=336,
+        consumer_pdl=True,
+        epilogue_scaled_silu_cols=320,
+        epilogue_scaled_silu_scale=0.25,
+    )
+    TUNING.validate_query(q, pro5000)
+    backends = {
+        cfg.backend
+        for _, cfg in TUNING.choices(replace(q, autotune_effort="audit"), pro5000)
+    }
+    assert "tc" in backends
+    assert "simt" in backends
+    assert "torch" in backends
+    assert "mma" not in backends
+    assert "prefill" not in backends
+    # DSMEM-eligible sk=4 (84 CTAs on 110 SMs) must be present in default choices.
+    default_tc_sks = {
+        cfg.split_k for _, cfg in TUNING.choices(q, pro5000) if cfg.backend == "tc"
+    }
+    assert 4 in default_tc_sks
+
+    with pytest.raises(TypeError, match="consumer_pdl"):
+        TUNING.validate_query(replace(q, consumer_pdl=1), pro5000)
+    with pytest.raises(ValueError, match="epilogue_scaled_silu_cols"):
+        TUNING.validate_query(replace(q, epilogue_scaled_silu_cols=-1), pro5000)
+    with pytest.raises(ValueError, match="epilogue_scaled_silu_cols"):
+        TUNING.validate_query(replace(q, epilogue_scaled_silu_cols=337), pro5000)
+    with pytest.raises(ValueError, match="epilogue_scaled_silu_scale"):
+        TUNING.validate_query(replace(q, epilogue_scaled_silu_scale=0.0), pro5000)
+    with pytest.raises(TypeError, match="epilogue_scaled_silu_scale"):
+        TUNING.validate_query(replace(q, epilogue_scaled_silu_scale=True), pro5000)
+    with pytest.raises(ValueError, match="bfloat16 output"):
+        TUNING.validate_query(replace(q, output_dtype="float32"), pro5000)
+    with pytest.raises(ValueError, match="does not support bias"):
+        TUNING.validate_query(replace(q, bias_dtype="bfloat16"), pro5000)
+
+    # mixed_vector is excluded when epilogue_scaled_silu_cols > 0.
+    q_mixed = replace(q, weight_dtype="float32")
+    mixed_backends = {
+        cfg.backend
+        for _, cfg in TUNING.choices(replace(q_mixed, autotune_effort="audit"), pro5000)
+    }
+    assert "mixed_vector" not in mixed_backends
+    with pytest.raises(ValueError, match="mixed vector"):
+        TUNING.validate_config(q_mixed, GemvConfig(backend="mixed_vector"), pro5000)
+
+
+def test_bf16_gemv_pdl_context_key_respects_query_default_and_env_override(monkeypatch):
+    from b12x._lib.utils import pdl as pdl_utils
+    from b12x.gemm.bf16_gemv import _preparation as gemv_prep
+
+    monkeypatch.setattr(pdl_utils, "get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr(gemv_prep, "sm120_dsmem_context_key", lambda *_a, **_k: True)
+    monkeypatch.delenv("B12X_BF16_GEMV_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+
+    assert gemv_prep._bf16_gemv_pdl_key({"consumer_pdl": False}, {}, 0)[0] is False
+    assert gemv_prep._bf16_gemv_pdl_key({"consumer_pdl": True}, {}, 0)[0] is True
+    monkeypatch.setenv("B12X_BF16_GEMV_PDL", "0")
+    assert gemv_prep._bf16_gemv_pdl_key({"consumer_pdl": True}, {}, 0)[0] is False
+    monkeypatch.setenv("B12X_BF16_GEMV_PDL", "1")
+    assert gemv_prep._bf16_gemv_pdl_key({"consumer_pdl": False}, {}, 0)[0] is True

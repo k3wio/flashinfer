@@ -287,11 +287,15 @@ def test_wo_a16_splitk_flags_live_in_caller_scratch_and_zero_per_launch(monkeypa
     assert zeroed[-1] == (splitk_flags, 5678)
 
 
-def test_all_tc_gemv_families_drop_process_global_flag_caches():
+def test_all_tc_gemv_families_drop_process_global_flag_caches(
+    monkeypatch: pytest.MonkeyPatch,
+):
     from b12x.gemm.bf16_gemv import _preparation as bf16_prep, _tensor_core as bf16_tc
     from b12x.gemm.bf16_gemv._tuning import GemvConfig, GemvQuery
     from b12x.gemm.blockscaled import _mxfp8_tc_gemv, _nvfp4_tc_gemv
     from b12x.gemm.wo_projection import _tc_gemv as wo_tc
+
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
 
     assert not hasattr(bf16_tc, "_TC_SPLITK_BUFFERS")
     assert not hasattr(bf16_tc, "tc_splitk_buffers")

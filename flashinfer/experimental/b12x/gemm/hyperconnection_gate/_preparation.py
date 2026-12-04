@@ -8,7 +8,7 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
-from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from ._tuning import Config, Query, TUNING, projection_query, projection_config
 
 
@@ -42,6 +42,7 @@ def compile_gate(query_payload, config_payload, ordinal, emit_mxfp8=False):
                     torch.bfloat16,
                     torch.bfloat16,
                     q.max_rows,
+                    q.rank,
                     H=q.hidden_size,
                     S=q.streams,
                     R=q.rank,
@@ -66,6 +67,7 @@ def compile_gate(query_payload, config_payload, ordinal, emit_mxfp8=False):
                     torch.float8_e4m3fn,
                     torch.uint8,
                     q.max_rows,
+                    q.rank,
                     H=q.hidden_size,
                     S=q.streams,
                     R=q.rank,
@@ -122,6 +124,41 @@ class State:
     device: torch.device
     programs: dict
     emit_mxfp8: bool = False
+    activated_buf: torch.Tensor | None = None
+
+    def _validate_source(self, source: torch.Tensor, rows: int) -> None:
+        q = self.query
+        if (
+            source.shape != (rows, q.rank)
+            or source.dtype != torch.bfloat16
+            or source.device != self.device
+            or source.data_ptr() % 16
+        ):
+            raise ValueError(
+                "hyperconnection gate requires aligned contiguous BF16 operands of the prepared shapes"
+            )
+        if source.stride(1) != 1 or (
+            rows > 1 and (source.stride(0) < q.rank or source.stride(0) % 16 != 0)
+        ):
+            raise ValueError(
+                "hyperconnection gate requires unit column stride "
+                "and 16-element aligned disjoint row strides"
+            )
+
+    def _materialize_contiguous_source(
+        self, source: torch.Tensor, out: torch.Tensor, rows: int
+    ) -> torch.Tensor:
+        if source.is_contiguous():
+            return source
+        q = self.query
+        if q.hidden_size >= q.rank:
+            buf = out.view(-1)[: rows * q.rank].view(rows, q.rank)
+        else:
+            if self.activated_buf is None:
+                raise RuntimeError("strided source requires prepared scratch buffer")
+            buf = self.activated_buf[:rows]
+        buf.copy_(source)
+        return buf
 
     def run(self, source, weight, normalized, out, workspace):
         import triton
@@ -133,13 +170,13 @@ class State:
         rows = source.shape[0]
         if not 0 <= rows <= q.max_rows:
             raise ValueError("hyperconnection gate rows exceed prepared capacity")
+        self._validate_source(source, rows)
         expected = (
-            (rows, q.rank),
             (q.streams * q.hidden_size, q.rank),
             (rows, q.streams * q.hidden_size),
             (rows, q.hidden_size),
         )
-        tensors = (source, weight, normalized, out)
+        tensors = (weight, normalized, out)
         for tensor, shape in zip(tensors, expected):
             if (
                 tensor.shape != shape
@@ -163,10 +200,11 @@ class State:
             raise ValueError(
                 "hyperconnection gate workspace must cover the BF16 logit capacity"
             )
+        inputs = (source, weight, normalized)
         if any(
             _overlaps(target, tensor)
             for target in (out, workspace)
-            for tensor in tensors[:3]
+            for tensor in inputs
         ) or _overlaps(out, workspace):
             raise ValueError(
                 "hyperconnection gate output and workspace must not overlap inputs or each other"
@@ -174,6 +212,7 @@ class State:
         if not rows:
             return
         if c.implementation == "fused":
+            x_stride = source.stride(0) if rows > 1 else q.rank
             projection_gate[
                 (triton.cdiv(rows, c.tile_m), triton.cdiv(q.hidden_size, c.tile_h))
             ](
@@ -182,6 +221,7 @@ class State:
                 normalized,
                 out,
                 rows,
+                x_stride,
                 H=q.hidden_size,
                 S=q.streams,
                 R=q.rank,
@@ -192,11 +232,12 @@ class State:
                 num_stages=c.num_stages,
             )
         else:
+            active_source = self._materialize_contiguous_source(source, out, rows)
             logits = workspace[:rows]
             if c.implementation == "torch":
-                torch.mm(source, weight.T, out=logits)
+                torch.mm(active_source, weight.T, out=logits)
             else:
-                self.programs["gemv"](source, weight, logits)
+                self.programs["gemv"](active_source, weight, logits)
             hc._gate_mean_launch(
                 normalized, logits, out, q.streams, q.hidden_size, c.gate_block
             )
@@ -215,13 +256,13 @@ class State:
         rows = source.shape[0]
         if not 0 <= rows <= q.max_rows:
             raise ValueError("hyperconnection gate rows exceed prepared capacity")
+        self._validate_source(source, rows)
         expected = (
-            (rows, q.rank),
             (q.streams * q.hidden_size, q.rank),
             (rows, q.streams * q.hidden_size),
             (rows, q.hidden_size),
         )
-        tensors = (source, weight, normalized, out)
+        tensors = (weight, normalized, out)
         for tensor, shape in zip(tensors, expected):
             if (
                 tensor.shape != shape
@@ -265,9 +306,10 @@ class State:
             raise ValueError(
                 "hyperconnection gate workspace must cover the BF16 logit capacity"
             )
+        inputs = (source, weight, normalized)
         outputs = (out, a_values, a_scales, workspace)
         if any(
-            _overlaps(target, tensor) for target in outputs for tensor in tensors[:3]
+            _overlaps(target, tensor) for target in outputs for tensor in inputs
         ) or any(
             _overlaps(outputs[i], outputs[j])
             for i in range(len(outputs))
@@ -280,6 +322,7 @@ class State:
             return
         if c.implementation == "fused":
             bm, bh = _mxfp8_fused_tiles(q, c)
+            x_stride = source.stride(0) if rows > 1 else q.rank
             projection_gate_mxfp8[
                 (triton.cdiv(rows, bm), triton.cdiv(q.hidden_size, bh))
             ](
@@ -290,6 +333,7 @@ class State:
                 a_values,
                 a_scales,
                 rows,
+                x_stride,
                 H=q.hidden_size,
                 S=q.streams,
                 R=q.rank,
@@ -300,11 +344,12 @@ class State:
                 num_stages=c.num_stages,
             )
         else:
+            active_source = self._materialize_contiguous_source(source, out, rows)
             logits = workspace[:rows]
             if c.implementation == "torch":
-                torch.mm(source, weight.T, out=logits)
+                torch.mm(active_source, weight.T, out=logits)
             else:
-                self.programs["gemv"](source, weight, logits)
+                self.programs["gemv"](active_source, weight, logits)
             hc._gate_mean_mxfp8_launch(
                 normalized,
                 logits,
@@ -336,6 +381,36 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
         FrozenMapping({"emit_mxfp8": True}) if emit_mxfp8 else FrozenMapping()
     )
 
+    def memory_requirements(config, device):
+        from b12x.preparation import current_plan, current_prepared_state
+
+        if config.implementation != "fused" and query.hidden_size < query.rank:
+            nbytes = int(query.max_rows) * int(query.rank) * 2
+            try:
+                existing = current_prepared_state()
+                plan_key = current_plan()
+            except RuntimeError:
+                existing = None
+                plan_key = plan_obj
+            resident = (
+                nbytes
+                if (
+                    existing is not None
+                    and getattr(existing, "activated_buf", None) is not None
+                )
+                else 0
+            )
+            return MemoryRequirements(
+                persistent=(
+                    PersistentMemory(
+                        ("gemm.hyperconnection_gate.activated", plan_key),
+                        nbytes,
+                        resident,
+                    ),
+                )
+            )
+        return MemoryRequirements()
+
     def materialize(selection, device):
         programs = compile_gate(
             TUNING.encode_query(query),
@@ -344,23 +419,39 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
             emit_mxfp8,
         )
         load_programs(programs)
+        resolved_device = torch.device("cuda", device.ordinal)
+        activated_buf = (
+            torch.empty(
+                (query.max_rows, query.rank),
+                dtype=torch.bfloat16,
+                device=resolved_device,
+            )
+            if (
+                selection.config.implementation != "fused"
+                and query.hidden_size < query.rank
+            )
+            else None
+        )
         return attach_programs(
             State(
                 query,
                 selection.config,
-                torch.device("cuda", device.ordinal),
+                resolved_device,
                 programs,
                 emit_mxfp8=emit_mxfp8,
+                activated_buf=activated_buf,
             ),
             programs,
         )
 
-    return Plan(
+    plan_obj = Plan(
         contract=TUNING,
         query=query,
         invocation=canonical_invocation,
         override=override,
-        shared=True,
+        # When hidden_size < rank, non-fused candidates allocate a mutable
+        # activated_buf on State; keep such plans unshared across streams.
+        shared=not (query.hidden_size < query.rank),
         _compile_jobs=lambda config, device: (
             CompileJob.create(
                 "b12x.gemm.hyperconnection_gate._preparation:compile_gate",
@@ -370,6 +461,7 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
                 emit_mxfp8,
             ),
         ),
-        _memory_requirements=lambda config, device: MemoryRequirements(),
+        _memory_requirements=memory_requirements,
         _materialize=materialize,
     )
+    return plan_obj

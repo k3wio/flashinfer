@@ -1362,6 +1362,7 @@ def _mxfp8_tc_gemv_auto_dsmem(
         estimated_regs_per_thread=est_regs,
         max_rows_for_split4=None,
         env_var="B12X_TC_GEMV_DSMEM_SPLIT",
+        default=True,
     )
 
 

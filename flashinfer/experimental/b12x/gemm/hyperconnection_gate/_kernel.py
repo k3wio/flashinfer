@@ -4,13 +4,14 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit(do_not_specialize=["rows", "x_stride"])
 def projection_gate(
     source,
     weight,
     normalized,
     out,
     rows,
+    x_stride,
     H: tl.constexpr,
     S: tl.constexpr,
     R: tl.constexpr,
@@ -27,7 +28,7 @@ def projection_gate(
     for step in range(tl.cdiv(R, BK)):
         k = step * BK + kk
         x = tl.load(
-            source + m[:, None] * R + k[None, :],
+            source + m[:, None] * x_stride + k[None, :],
             (m[:, None] < rows) & (k[None, :] < R),
             0,
         )
@@ -59,7 +60,7 @@ def projection_gate(
     )
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit(do_not_specialize=["rows", "x_stride"])
 def projection_gate_mxfp8(
     source,
     weight,
@@ -68,6 +69,7 @@ def projection_gate_mxfp8(
     a_values,
     a_scales,
     rows,
+    x_stride,
     H: tl.constexpr,
     S: tl.constexpr,
     R: tl.constexpr,
@@ -84,7 +86,7 @@ def projection_gate_mxfp8(
     for step in range(tl.cdiv(R, BK)):
         k = step * BK + kk
         x = tl.load(
-            source + m[:, None] * R + k[None, :],
+            source + m[:, None] * x_stride + k[None, :],
             (m[:, None] < rows) & (k[None, :] < R),
             0,
         )

@@ -51,10 +51,11 @@ def _prepare_bf16_plan(
 @pytest.mark.parametrize("split_k", [2, 4])
 @pytest.mark.parametrize("pass_workspace", [True, False])
 def test_bf16_tc_gemv_dual_stream_cuda_graph_glm53_kda_shape(
-    split_k: int, pass_workspace: bool
+    split_k: int, pass_workspace: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Reproduce GLM-5.3 KDA concurrent [16, 2048] x [128, 2048]^T overlap."""
     dev = require_b12x()
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
     torch.manual_seed(20261129 + split_k * 17 + int(pass_workspace))
     m, k, n = 16, 2048, 128
     x = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 0.25
@@ -127,10 +128,11 @@ def test_bf16_tc_gemv_dual_stream_cuda_graph_glm53_kda_shape(
 
 @pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
 def test_blockscaled_tc_gemv_dual_stream_cuda_graph_poisoned_workspace(
-    recipe: str,
+    recipe: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Identical-shape MXFP8/NVFP4 split-K TC-GEMVs on concurrent streams."""
     dev = require_b12x()
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
     torch.manual_seed(3100 + (0 if recipe == "mxfp8" else 1))
     m, k, n, split_k = 16, 1024, 256, 4
     w_a, dec_a, _ = make_weight(recipe, n, k)
@@ -223,9 +225,12 @@ def test_blockscaled_tc_gemv_dual_stream_cuda_graph_poisoned_workspace(
         sess.close()
 
 
-def test_mxfp8_tc_gemv_rope_flags_none_dual_stream_compatibility() -> None:
+def test_mxfp8_tc_gemv_rope_flags_none_dual_stream_compatibility(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify projection_overlap.py contract: compile_mxfp8_tc_gemv_rope(..., flags=None)."""
     dev = require_b12x()
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
     torch.manual_seed(3201)
     m, k, n, split_k = 8, 1024, 512, 4
     head_dim, rope_dim = 512, 64
@@ -426,6 +431,107 @@ def test_wo_a16_tc_gemv_dual_stream_cuda_graph_poisoned_scratch() -> None:
             assert torch.isfinite(out_b).all()
             torch.testing.assert_close(out_a, ref_a, atol=0, rtol=0)
             torch.testing.assert_close(out_b, ref_b, atol=0, rtol=0)
+    finally:
+        res.close()
+        sess.close()
+
+
+@pytest.mark.parametrize("split_k", [2, 4])
+def test_bf16_tc_gemv_consumer_pdl_dual_stream_single_session(
+    split_k: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Identical-shape consumer_pdl=True split-K plans in one PreparationSession must not share flags."""
+    dev = require_b12x()
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+    torch.manual_seed(20261204 + split_k)
+    m, k, n = 16, 2048, 128
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 0.25
+    w_a = torch.randn((n, k), dtype=torch.bfloat16, device=dev) * 0.25
+    w_b = torch.randn((n, k), dtype=torch.bfloat16, device=dev) * 0.25
+    out_a = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    out_b = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+
+    q = bf16_gemv.query_from_call(x, w_a, out=out_a, consumer_pdl=True)
+    cfg = GemvConfig(backend="tc", split_k=split_k)
+    plan_a = bf16_gemv.plan(q, override=cfg)
+    plan_b = bf16_gemv.plan(q, override=cfg)
+    assert plan_a.shared is False
+    assert plan_b.shared is False
+
+    sess = PreparationSession(device=dev, autotune=False)
+    res = sess.prepare(
+        (
+            plan_a.request(
+                name=f"bf16-pdl-a-sk{split_k}",
+                prepare_call=lambda st: PreparedCall(
+                    run=lambda: st.run(x, w_a, out=out_a),
+                    output=out_a,
+                    owners=(x, w_a, out_a),
+                ),
+            ),
+            plan_b.request(
+                name=f"bf16-pdl-b-sk{split_k}",
+                prepare_call=lambda st: PreparedCall(
+                    run=lambda: st.run(x, w_b, out=out_b),
+                    output=out_b,
+                    owners=(x, w_b, out_b),
+                ),
+            ),
+        )
+    )
+    try:
+        state_a = plan_a._prepared.state
+        state_b = plan_b._prepared.state
+        assert state_a is not state_b
+        assert state_a.flags is not None and state_b.flags is not None
+        assert state_a.flags.data_ptr() != state_b.flags.data_ptr()
+
+        mem_a = plan_a.memory_requirements()
+        assert mem_a.scratch_nbytes > 0
+        ws_a = torch.full((mem_a.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
+        ws_b = torch.full((mem_a.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
+
+        ref_a = torch.mm(x, w_a.T)
+        ref_b = torch.mm(x, w_b.T)
+
+        main_stream = torch.cuda.Stream(device=dev)
+        aux_stream = torch.cuda.Stream(device=dev)
+        ev_fork = torch.cuda.Event()
+        ev_join = torch.cuda.Event()
+
+        def _body() -> None:
+            ws_a.fill_(0xFF)
+            ws_b.fill_(0xFF)
+            ev_fork.record(main_stream)
+            aux_stream.wait_event(ev_fork)
+            bf16_gemv.mm(x, w_a, plan=plan_a, out=out_a, workspace=ws_a)
+            with torch.cuda.stream(aux_stream):
+                bf16_gemv.mm(x, w_b, plan=plan_b, out=out_b, workspace=ws_b)
+                ev_join.record(aux_stream)
+            main_stream.wait_event(ev_join)
+
+        with torch.cuda.stream(main_stream):
+            _body()
+        torch.cuda.synchronize(dev)
+        torch.testing.assert_close(out_a, ref_a, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(out_b, ref_b, atol=2e-2, rtol=2e-2)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=main_stream):
+            _body()
+        torch.cuda.synchronize(dev)
+
+        for _ in range(100):
+            out_a.fill_(float("nan"))
+            out_b.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(dev)
+            assert torch.isfinite(out_a).all()
+            assert torch.isfinite(out_b).all()
+            assert torch.all(state_a.flags == 0)
+            assert torch.all(state_b.flags == 0)
+            torch.testing.assert_close(out_a, ref_a, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(out_b, ref_b, atol=2e-2, rtol=2e-2)
     finally:
         res.close()
         sess.close()

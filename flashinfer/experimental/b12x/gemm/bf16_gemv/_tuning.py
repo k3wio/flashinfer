@@ -1,6 +1,7 @@
 """Startup selection for unquantized BF16 and FP32 projections."""
 
 from dataclasses import asdict, dataclass, field, fields
+import math
 
 from b12x.preparation import (
     FrozenMapping,
@@ -30,12 +31,23 @@ class GemvQuery:
     output_contiguous: bool = True
     output_aligned: bool = True
     bias_dtype: str | None = None
+    consumer_pdl: bool = False
+    epilogue_scaled_silu_cols: int = 0
+    epilogue_scaled_silu_scale: float = 0.25
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
         object.__setattr__(
             self, "autotune_effort", AutotuneEffort(self.autotune_effort).value
         )
+        if isinstance(self.epilogue_scaled_silu_scale, (int, float)) and not isinstance(
+            self.epilogue_scaled_silu_scale, bool
+        ):
+            object.__setattr__(
+                self,
+                "epilogue_scaled_silu_scale",
+                float(self.epilogue_scaled_silu_scale),
+            )
 
 
 _PREFILL_TK128_TILES = (
@@ -86,13 +98,37 @@ def validate_query(query):
         "weight_aligned",
         "output_contiguous",
         "output_aligned",
+        "consumer_pdl",
     ):
         if type(getattr(query, name)) is not bool:
             raise TypeError(f"projection {name} must be a boolean")
+    if type(query.epilogue_scaled_silu_cols) is not int:
+        raise TypeError("epilogue_scaled_silu_cols must be an int")
+    if not 0 <= query.epilogue_scaled_silu_cols <= query.out_features:
+        raise ValueError(
+            "epilogue_scaled_silu_cols must be an integer in [0, out_features]"
+        )
+    if isinstance(query.epilogue_scaled_silu_scale, bool) or not isinstance(
+        query.epilogue_scaled_silu_scale, (int, float)
+    ):
+        raise TypeError("epilogue_scaled_silu_scale must be a finite float")
+    if (
+        not math.isfinite(query.epilogue_scaled_silu_scale)
+        or query.epilogue_scaled_silu_scale <= 0.0
+    ):
+        raise ValueError("epilogue_scaled_silu_scale must be a positive finite float")
+    if query.epilogue_scaled_silu_cols > 0:
+        if query.output_dtype != "bfloat16":
+            raise ValueError("epilogue_scaled_silu requires bfloat16 output")
+        if query.bias_dtype is not None:
+            raise ValueError("epilogue_scaled_silu does not support bias")
 
 
 def _mma_eligible(query):
-    return query.source_dtype == query.weight_dtype == "bfloat16"
+    return (
+        query.source_dtype == query.weight_dtype == "bfloat16"
+        and query.epilogue_scaled_silu_cols == 0
+    )
 
 
 def _mma_preferred(query):
@@ -112,7 +148,6 @@ def _tc_eligible(query):
         and query.source_aligned
         and query.weight_contiguous
         and query.weight_aligned
-        and query.output_contiguous
     )
 
 
@@ -133,6 +168,7 @@ def _torch_eligible(query):
 def _prefill_eligible(query):
     return (
         query.bias_dtype is None
+        and query.epilogue_scaled_silu_cols == 0
         and query.source_dtype == query.weight_dtype == "bfloat16"
         and query.in_features % 64 == 0
         and query.source_contiguous
@@ -144,24 +180,89 @@ def _prefill_eligible(query):
     )
 
 
+def _device_sm_count(device) -> int | None:
+    if device is None:
+        return None
+    sm_count = getattr(device, "sm_count", None)
+    if sm_count is None:
+        identity = getattr(device, "identity", None)
+        sm_count = getattr(identity, "sm_count", None)
+    if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+        return None
+    return sm_count
+
+
+def _device_cc(device) -> tuple[int, int] | None:
+    if device is None:
+        return None
+    cc = getattr(device, "compute_capability", None)
+    if cc is None:
+        identity = getattr(device, "identity", None)
+        cc = getattr(identity, "compute_capability", None)
+    return None if cc is None else tuple(cc)
+
+
+def _weight_bytes(query) -> int:
+    elem_bytes = 4 if query.weight_dtype == "float32" else 2
+    return query.in_features * query.out_features * elem_bytes
+
+
 def default_config(query, device):
+    sm_count = _device_sm_count(device)
+    is_sm120 = _device_cc(device) == (12, 0)
+    tc_96sm_ext = (
+        sm_count is not None
+        and sm_count >= 96
+        and query.max_rows <= 32
+        and (
+            not _torch_eligible(query)
+            or query.epilogue_scaled_silu_cols > 0
+            or query.consumer_pdl
+        )
+    )
     if (
-        device is not None
-        and device.sm_count >= 128
-        and _tc_eligible(query)
-        and query.max_rows <= 16
+        _tc_eligible(query)
         and query.out_features <= 4096
+        and (query.max_rows <= 16 or tc_96sm_ext)
     ):
         n_blocks = (query.out_features + 15) // 16
-        if n_blocks < device.sm_count // 2:
-            tc_splits = _tc_split_k_candidates(query)
-            if any(sk > 1 for sk in tc_splits):
-                target_ctas = min(96, device.sm_count // 2)
-                best_sk = next(
-                    (sk for sk in tc_splits if n_blocks * sk >= target_ctas),
-                    tc_splits[-1],
+        tc_splits = _tc_split_k_candidates(query, device)
+        if (
+            sm_count is not None
+            and sm_count >= 96
+            and n_blocks < sm_count // 2
+            and any(sk > 1 for sk in tc_splits)
+        ):
+            if is_sm120:
+                dsmem_cands = [
+                    sk
+                    for sk in tc_splits
+                    if sk in (2, 4) and 64 <= n_blocks * sk <= sm_count
+                ]
+                if dsmem_cands:
+                    return GemvConfig(backend="tc", split_k=dsmem_cands[-1])
+            dram_floor = (
+                96
+                if (
+                    _weight_bytes(query) >= (1 << 20)
+                    and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
                 )
-                return GemvConfig(backend="tc", split_k=best_sk)
+                else 0
+            )
+            target_ctas = max(min(96, sm_count // 2), dram_floor)
+            best_sk = next(
+                (sk for sk in tc_splits if n_blocks * sk >= target_ctas),
+                tc_splits[-1],
+            )
+            return GemvConfig(backend="tc", split_k=best_sk)
+        if query.max_rows > 8:
+            # efficiency_predicates prunes backend="torch" whenever _tc_eligible,
+            # max_rows <= 16, and out_features <= 4096 regardless of sm_count (and
+            # for 17 <= max_rows <= 32 under tc_96sm_ext). _tc_split_k_candidates
+            # returns a non-empty ascending tuple with 1 first whenever legal, so
+            # tc_splits[0] yields split_k=1 when legal and otherwise the smallest
+            # legal split_k > 1 (e.g., out_features <= 496 on <96-SM / device=None).
+            return GemvConfig(backend="tc", split_k=tc_splits[0])
     if _torch_eligible(query) and query.max_rows > 8:
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64
@@ -189,9 +290,9 @@ def default_config(query, device):
         rows_per_tile == 8
         and query.max_rows <= 8
         and query.out_features >= 16384
-        and device is not None
-        and device.sm_count <= 64
-        and query.out_features // 8 >= device.sm_count
+        and sm_count is not None
+        and sm_count <= 64
+        and query.out_features // 8 >= sm_count
     ):
         block_threads = 256
     return GemvConfig(
@@ -202,11 +303,12 @@ def default_config(query, device):
 def _tc_split_k_candidates(query, device=None):
     from ._tensor_core import TC_SPLIT_K_VALUES, tc_chunk_k
 
+    sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
     max_ctas = (
-        max(96, 2 * int(device.sm_count))
-        if (device is not None and device.sm_count <= 64)
+        max(96, 2 * int(sm_count))
+        if (sm_count is not None and sm_count <= 64)
         else 1024
     )
     cands = []
@@ -236,11 +338,12 @@ def validate_config(query, config, device):
     if config.backend != "prefill" and config.prefill_tile is not None:
         raise ValueError("prefill_tile only configures prefill projection")
     if config.backend in ("simt", "mixed_vector"):
-        if config.backend == "mixed_vector" and not (
-            query.source_dtype == "bfloat16" and query.weight_dtype == "float32"
+        if config.backend == "mixed_vector" and (
+            not (query.source_dtype == "bfloat16" and query.weight_dtype == "float32")
+            or query.epilogue_scaled_silu_cols > 0
         ):
             raise ValueError(
-                "mixed vector projection requires BF16 source and FP32 weights"
+                "mixed vector projection requires BF16 source, FP32 weights, and no epilogue_scaled_silu"
             )
         if type(config.rows_per_tile) is not int or config.rows_per_tile not in (
             1,
@@ -292,7 +395,11 @@ def validate_config(query, config, device):
 
 def _parameters(query, device):
     backends = ["simt"]
-    if query.source_dtype == "bfloat16" and query.weight_dtype == "float32":
+    if (
+        query.source_dtype == "bfloat16"
+        and query.weight_dtype == "float32"
+        and query.epilogue_scaled_silu_cols == 0
+    ):
         backends.append("mixed_vector")
     if _mma_eligible(query):
         backends.append("mma")
@@ -321,15 +428,17 @@ def _parameters(query, device):
             and choice["split_k"] == 1
         )
 
+    sm_count = _device_sm_count(device)
+    is_sm120 = _device_cc(device) == (12, 0)
     n_blocks = (query.out_features + 15) // 16
-    weight_bytes = query.in_features * query.out_features * 2
+    weight_bytes = _weight_bytes(query)
     min_dram_ctas = (
         96
         if (
-            device is not None
-            and device.sm_count >= 128
+            sm_count is not None
+            and sm_count >= 96
             and weight_bytes >= (1 << 20)
-            and any(n_blocks * sk >= 96 for sk in tc_splits)
+            and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
         )
         else 0
     )
@@ -359,10 +468,14 @@ def _parameters(query, device):
         # small-M decode shapes (M <= 16, N <= 4096) where single-launch
         # TC-GEMV is eligible, hot-L2 benchmarking over-favors cuBLASLt
         # two-kernel split-K which is slower in cold DRAM across 93 layers.
-        # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
-        # Similarly, on >=128-SM GPUs, DRAM-bound weights (>=1 MiB) need at
-        # least 96 CTAs to hide GDDR7 latency; hot-L2 tuning otherwise picks
-        # under-occupied split_k (e.g. 48 CTAs for router N=384).
+        # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM unless
+        # fused epilogue ScaledSilu or consumer PDL applies (M <= 32).
+        # Similarly, on >=96-SM GPUs (RTX PRO 5000 110 SMs / PRO 6000 188 SMs),
+        # DRAM-bound weights (>=1 MiB) need at least 96 CTAs when using split-K
+        # (`split_k > 1`) to hide GDDR7 latency; hot-L2 tuning otherwise picks
+        # under-occupied split_k (e.g. 42 CTAs for N=336 or 48 CTAs for N=384).
+        # Single-launch `split_k == 1` is exempt (zero memset/reduction), and
+        # SM120 DSMEM-eligible `split_k in (2, 4)` with >= 64 CTAs stays eligible.
         efficiency_predicates=(
             lambda choice: (
                 (choice["backend"] != "mma" or _mma_preferred(query))
@@ -380,13 +493,37 @@ def _parameters(query, device):
                 and not (
                     choice["backend"] == "torch"
                     and _tc_eligible(query)
-                    and query.max_rows <= 16
                     and query.out_features <= 4096
+                    and (
+                        query.max_rows <= 16
+                        or (
+                            sm_count is not None
+                            and sm_count >= 96
+                            and query.max_rows <= 32
+                            and (
+                                query.epilogue_scaled_silu_cols > 0
+                                or query.consumer_pdl
+                            )
+                        )
+                    )
                 )
                 and not (
                     choice["backend"] == "tc"
+                    and choice["split_k"] > 1
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
+                    and not (
+                        is_sm120
+                        and choice["split_k"] in (2, 4)
+                        and n_blocks * choice["split_k"] >= 64
+                    )
+                )
+                and not (
+                    choice["backend"] == "simt"
+                    and sm_count is not None
+                    and sm_count >= 96
+                    and weight_bytes >= (1 << 20)
+                    and choice["rows_per_tile"] < min(query.max_rows, 4)
                 )
             ),
         ),
@@ -396,7 +533,7 @@ def _parameters(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.bf16_gemv",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=25,
     query_fields=frozenset(field.name for field in fields(GemvQuery)),
     config_fields=frozenset(field.name for field in fields(GemvConfig)),
@@ -424,7 +561,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=21,
+    candidate_contract_version=28,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

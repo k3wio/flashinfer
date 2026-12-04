@@ -35,7 +35,7 @@ def test_bumped_candidate_contract_versions():
     from b12x.norm.mhc import _tuning as mhc_tuning
 
     assert moe_tuning.TUNING.candidate_contract_version == 78
-    assert bf16_gemv_tuning.TUNING.candidate_contract_version == 21
+    assert bf16_gemv_tuning.TUNING.candidate_contract_version == 28
     assert mhc_tuning.TUNING.candidate_contract_version == 34
 
 
