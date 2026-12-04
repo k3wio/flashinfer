@@ -163,16 +163,15 @@ def _weight_bytes(query) -> int:
 
 def default_config(query, device):
     sm_count = _device_sm_count(device)
-    if (
-        sm_count is not None
-        and sm_count >= 96
-        and _tc_eligible(query)
-        and query.max_rows <= 16
-        and query.out_features <= 4096
-    ):
+    if _tc_eligible(query) and query.max_rows <= 16 and query.out_features <= 4096:
         n_blocks = (query.out_features + 15) // 16
         tc_splits = _tc_split_k_candidates(query, device)
-        if n_blocks < sm_count // 2 and any(sk > 1 for sk in tc_splits):
+        if (
+            sm_count is not None
+            and sm_count >= 96
+            and n_blocks < sm_count // 2
+            and any(sk > 1 for sk in tc_splits)
+        ):
             dram_floor = (
                 96
                 if (
@@ -187,8 +186,15 @@ def default_config(query, device):
                 tc_splits[-1],
             )
             return GemvConfig(backend="tc", split_k=best_sk)
-        if 1 in tc_splits and query.max_rows > 8:
-            return GemvConfig(backend="tc", split_k=1)
+        if query.max_rows > 8:
+            # efficiency_predicates prunes backend="torch" whenever _tc_eligible,
+            # max_rows <= 16, and out_features <= 4096 regardless of sm_count.
+            # _tc_split_k_candidates returns a non-empty ascending tuple with 1
+            # first whenever present (out_features >= 497 / n_blocks >= 32 or no
+            # legal split_k > 1), so tc_splits[0] yields split_k=1 when legal and
+            # otherwise the smallest legal split_k > 1 (e.g., out_features <= 496
+            # on <96-SM / device=None).
+            return GemvConfig(backend="tc", split_k=tc_splits[0])
     if _torch_eligible(query) and query.max_rows > 8:
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64
