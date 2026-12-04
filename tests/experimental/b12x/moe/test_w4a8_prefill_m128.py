@@ -1198,9 +1198,9 @@ def test_dynamic_monolithic_nvfp4_output_4byte_alignment_fallback(
     device = require_b12x()
     e, h, n, m, top_k = 8, 256, intermediate_size, 32, 2
     gen = torch.Generator(device="cpu").manual_seed(441)
-    w13 = torch.randint(0, 256, (e, 2 * n, h // 2), generator=gen, dtype=torch.uint8).to(
-        device
-    )
+    w13 = torch.randint(
+        0, 256, (e, 2 * n, h // 2), generator=gen, dtype=torch.uint8
+    ).to(device)
     w2 = torch.randint(0, 256, (e, h, n // 2), generator=gen, dtype=torch.uint8).to(
         device
     )
@@ -1674,7 +1674,7 @@ def test_w4a8_m128_triton_route_plan_kernels_zero_worksteal_counters():
         NUM_EXPERTS=num_experts,
         TILE_M=tile_m,
         BLOCK_E=block_e,
-        BLOCK_ROUTES=_impl._DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS,
+        BLOCK_ROUTES=_impl._DYNAMIC_EXTERNAL_ROUTE_PLAN_BLOCK_ROUTES,
         num_warps=8,
     )
     torch.cuda.synchronize()

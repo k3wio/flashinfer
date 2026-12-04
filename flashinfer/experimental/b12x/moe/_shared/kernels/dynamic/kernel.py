@@ -169,6 +169,7 @@ class MoEDynamicKernelBackend:
         trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
         trellis_direct_lut: bool = False,
+        use_pdl: bool = False,
     ):
         """Record the dynamic-kernel specialization and reject unsupported recipe
         combinations.
@@ -367,6 +368,9 @@ class MoEDynamicKernelBackend:
             raise ValueError("w4a8_n64_tail requires w4a8_n64_repacked")
         self.direct_routing = bool(direct_routing)
         self.external_route_plan = bool(external_route_plan)
+        if use_pdl and not self.external_route_plan:
+            raise ValueError("use_pdl requires external_route_plan=True")
+        self.use_pdl = bool(use_pdl)
         self.materialize_intermediate = bool(materialize_intermediate)
         self.w4a8_m1_materialized = bool(
             self.w4a8_repacked
@@ -2408,6 +2412,7 @@ class MoEDynamicKernelBackend:
                 # spinning and the unscheduled CTAs unable to arrive.  Cooperative
                 # launch makes the all-CTA residency contract explicit.
                 cooperative=True,
+                use_pdl=self.use_pdl,
                 stream=stream,
             )
         # External split-materialized launch (same @cute.jit call, same
@@ -2981,10 +2986,17 @@ class MoEDynamicKernelBackend:
 
         if flat_tid == Int32(0):
             pair_head[Int32(0)] = Int32(0)
-            producers_done_count[Int32(0)] = Int32(0)
+            if cutlass.const_expr(not self.external_route_plan):
+                producers_done_count[Int32(0)] = Int32(0)
+                task_head[Int32(0)] = Int32(0)
             all_work_published[Int32(0)] = Int32(0)
-            task_head[Int32(0)] = Int32(0)
             task_tail[Int32(0)] = Int32(0)
+
+        # Wait for the preceding route-planning kernel only after stage 0 has
+        # zeroed independent scratch (scatter_output, expert_write_rows, queue
+        # heads), overlapping grid launch and output zeroing under SM120 PDL.
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         if cutlass.const_expr(self.w4a8_m1_materialized):
             # Fixed M=1 preparation is itself a grid-sized arithmetic domain:

@@ -745,10 +745,10 @@ def validate_moe_decode_config(
                 raise ValueError("the Triton route planner requires dynamic_tile_m=16")
             if not (
                 (
-                    query.quant_mode == "nvfp4"
+                    (query.quant_mode == "nvfp4" and 0 < query.routed_rows <= 4096)
                     or (
                         _compact_w4a8_query(query)
-                        and not query.deterministic_output
+                        and 0 < query.routed_rows <= 256
                         and query.controls.get(
                             "dynamic_work_source", "materialized_queue"
                         )
@@ -757,7 +757,6 @@ def validate_moe_decode_config(
                 )
                 and not query.deterministic_output
                 and query.activation == "silu"
-                and 0 < query.routed_rows <= 256
             ):
                 raise ValueError(
                     "the Triton route planner requires small nondeterministic NVFP4 or compact W4A8 SiLU workloads"
@@ -873,8 +872,8 @@ def _csf_default_config(query, config, device):
         rows, experts = query.routed_rows, query.num_experts
         if nvfp4:
             if 12 * experts <= rows < 48 * experts:
-                config = replace(config, dynamic_tile_m=32)
-            materialized = replace(config, dynamic_tile_m=128)
+                config = replace(config, dynamic_tile_m=32, route_planner="internal")
+            materialized = replace(config, dynamic_tile_m=128, route_planner="internal")
             if (
                 rows >= 48 * experts
                 and _nvfp4_materialization_eligible(query, materialized)
@@ -883,7 +882,10 @@ def _csf_default_config(query, config, device):
                 config = materialized
         elif query.quant_mode == "w4a8_mx" and config.dynamic_tile_m == 16:
             if rows >= 16 * experts:
-                config = replace(config, dynamic_tile_m=32)
+                planner = (
+                    config.route_planner if query.prequantized_input else "internal"
+                )
+                config = replace(config, dynamic_tile_m=32, route_planner=planner)
     # Expansion amortizes repeated decoding at high expert occupancy; tiny
     # launches and compact N64 kernels retain expansion as their default.
     min_tokens = 8 if query.quant_mode == "w4a8_mx" else 16
@@ -1330,7 +1332,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=78,
+    candidate_contract_version=79,
     knobs=(
         Knob(
             name="backend",
