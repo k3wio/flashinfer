@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
+from cutlass.cutlass_dsl import T
+from cutlass.cutlass_dsl import Uint32
+from cutlass.cutlass_dsl import Uint64
+from cutlass.cutlass_dsl import dsl_user_op
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import cutlass
@@ -13,7 +18,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _materialize_w4a16_topk_route_f32,
 )
 from b12x._lib.intrinsics.memory import (
-    ld_global_v4_u32,
+    create_l2_evict_first_policy,
     st_global_u32,
     st_global_v4_u32,
 )
@@ -23,6 +28,33 @@ from b12x.comm.pcie._cute_intrinsics import (
     unpack_bf16x2,
     unpack_f16x2,
 )
+
+
+@dsl_user_op
+def _ld_global_v4_u32_l2hint(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+):
+    """Load 128 bits (4 x uint32) from global memory with an L2 cache policy."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
 
 
 class W4A16TopKSumKernel:
@@ -584,6 +616,7 @@ class W4A16TopKSumKernel:
             fc2_base_addr = Int64(fc2_flat.iterator.toint())
             out_base_addr = Int64(output_flat.iterator.toint())
             out_aligned16 = (out_base_addr & Int64(15)) == Int64(0)
+            fc2_l2_policy = create_l2_evict_first_policy()
             pack = tile_start + tid
             while pack < tile_end:
                 acc = cute.make_rmem_tensor((8,), cutlass.Float32)
@@ -595,7 +628,7 @@ class W4A16TopKSumKernel:
                     addr = fc2_base_addr + (
                         Int64(row) * Int64(packs) + Int64(pack)
                     ) * Int64(16)
-                    words = ld_global_v4_u32(addr)
+                    words = _ld_global_v4_u32_l2hint(addr, fc2_l2_policy)
                     if cutlass.const_expr(self.apply_topk_weights):
                         wt = aw[i]
                         for p in cutlass.range_constexpr(4):

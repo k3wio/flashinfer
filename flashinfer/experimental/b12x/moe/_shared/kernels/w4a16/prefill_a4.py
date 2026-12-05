@@ -153,6 +153,57 @@ def prmt_b32_reg(a: Uint32, b: Uint32, sel: Uint32, *, loc=None, ip=None) -> Uin
     )
 
 
+@dsl_user_op
+def _create_l2_evict_last_policy(*, loc=None, ip=None) -> Uint64:
+    """Create an L2 evict-last policy for producer-to-consumer handoff rows."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_last.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_v4_u32_l2hint(
+    base_ptr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    cache_policy: Uint64,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Store 128 bits (4 x uint32) to global memory with an L2 cache policy."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.L2::cache_hint.v4.u32 [$0], {$1, $2, $3, $4}, $5;",
+        "l,r,r,r,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 def _lifted_to_e4m3(word: Uint32) -> Uint32:
     """Bytewise ``lifted - 120`` for kept (bit 7 set) scales, 0 for flushed ones."""
     return (word & Uint32(0x7F7F7F7F)) + ((word >> Uint32(4)) & Uint32(0x08080808))
@@ -1242,6 +1293,7 @@ class A4PackedPrefillGemm:
     ):
         self._stage_epilogue(acc, smem_base, lane, m_warp, slot, alpha)
         route_base = smem_base + Int32(self.route_off)
+        out_l2_policy = _create_l2_evict_last_policy()
         # A warp stores one 512-byte output row as 32 x 16 bytes.
         for i in cutlass.range_constexpr(self.block_m * 32 // self.threads):
             idx = tid + Int32(i * self.threads)
@@ -1255,7 +1307,9 @@ class A4PackedPrefillGemm:
                 dst = Int64(route) * Int64(self.hidden_size) + Int64(
                     n_tile * Int32(256) + (vec << Int32(3))
                 )
-                st_global_v4_u32(get_ptr_as_int64(out_bf16, dst), v0, v1, v2, v3)
+                _st_global_v4_u32_l2hint(
+                    get_ptr_as_int64(out_bf16, dst), v0, v1, v2, v3, out_l2_policy
+                )
 
     @cute.jit
     def _store_fc1(
@@ -1657,7 +1711,7 @@ def _compile_a4_kernels(
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        8,
+        9,
         int(terms),
         warps,
         swiglu_limit,
@@ -1724,7 +1778,7 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 8, key
+                    f"moe.w4a16.a4_prefill.{phase}", 9, key
                 ),
             )
         )
