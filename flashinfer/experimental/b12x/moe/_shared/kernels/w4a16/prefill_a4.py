@@ -42,7 +42,6 @@ stores unweighted per-route BF16 rows for the FP32 top-k sum.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 
 import cuda.bindings.driver as cuda
 import torch
@@ -80,8 +79,8 @@ from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
     a4_prefill_block_m,
     a4_prefill_enabled,
     a4_prefill_supported,
-    a4_prefill_terms,
-    a4_prefill_warps,
+    a4_prefill_terms as a4_prefill_terms,
+    a4_prefill_warps as a4_prefill_warps,
     tensors_overlap,
     validate_prequant_a4_inputs,
 )
@@ -1004,7 +1003,9 @@ class A4PackedPrefillGemm:
         csf_base_word = Uint32(0)
         csf_sec = Int32(0)
         csf_rg_local = Int32(0)
-        if cutlass.const_expr(not self.csf_inline_scales and not self.disjoint_aux_copy):
+        if cutlass.const_expr(
+            not self.csf_inline_scales and not self.disjoint_aux_copy
+        ):
             s_k16 = (tid >> Int32(4)) & Int32(3)
             s_chunk = (tid >> Int32(2)) & Int32(3)
             s_part = tid & Int32(3)
@@ -1942,7 +1943,7 @@ def _carve_sizes(
     for size in sizes:
         offsets.append(offset)
         offset = (offset + size + 255) // 256 * 256
-    return tuple(zip(offsets, sizes)), offset
+    return tuple(zip(offsets, sizes, strict=True)), offset
 
 
 def a4_prefill_scratch_bytes(
