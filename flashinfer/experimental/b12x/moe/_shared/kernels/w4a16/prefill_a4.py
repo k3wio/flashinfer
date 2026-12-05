@@ -1883,6 +1883,7 @@ def compile_w4a16_a4_prefill(
             element_dtype="bf16",
             apply_topk_weights=True,
             route_ids_dtype=ids_dtype,
+            discard_input=True,
         )
         for ids_dtype in (torch.int32, torch.int64)
     }

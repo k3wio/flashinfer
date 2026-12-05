@@ -43,6 +43,7 @@ def compile_w4a16_topk_sum(
     broadcast_svh: bool = False,
     float32_output: bool = False,
     apply_topk_weights: bool | None = None,
+    discard_input: bool = False,
 ) -> W4A16TopKSumCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     if route_ids_dtype not in (torch.int32, torch.int64):
@@ -50,6 +51,7 @@ def compile_w4a16_topk_sum(
     if apply_topk_weights is None:
         apply_topk_weights = _FP32_TOPK_WEIGHTS and not full_rotation
     apply_topk_weights = bool(apply_topk_weights)
+    discard_input = bool(discard_input)
     route_cutlass_dtype = (
         cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     )
@@ -67,6 +69,7 @@ def compile_w4a16_topk_sum(
         bool(broadcast_svh),
         bool(float32_output),
         apply_topk_weights,
+        discard_input,
     )
     cached = _SUM_CACHE.get(cache_key)
     if cached is not None:
@@ -108,6 +111,7 @@ def compile_w4a16_topk_sum(
         broadcast_svh=broadcast_svh,
         float32_output=float32_output,
         apply_topk_weights=apply_topk_weights,
+        discard_input=discard_input,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -126,7 +130,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            10,
+            11,
             cache_key,
         ),
     )
