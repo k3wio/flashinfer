@@ -815,10 +815,10 @@ def validate_moe_decode_config(
                 raise ValueError("the Triton route planner requires dynamic_tile_m=16")
             if not (
                 (
-                    query.quant_mode == "nvfp4"
+                    (query.quant_mode == "nvfp4" and 0 < query.routed_rows <= 4096)
                     or (
                         _compact_w4a8_query(query)
-                        and not query.deterministic_output
+                        and 0 < query.routed_rows <= 256
                         and query.controls.get(
                             "dynamic_work_source", "materialized_queue"
                         )
@@ -827,7 +827,6 @@ def validate_moe_decode_config(
                 )
                 and not query.deterministic_output
                 and query.activation == "silu"
-                and 0 < query.routed_rows <= 256
             ):
                 raise ValueError(
                     "the Triton route planner requires small nondeterministic NVFP4 or compact W4A8 SiLU workloads"
@@ -1498,7 +1497,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=79,
+    candidate_contract_version=80,
     knobs=(
         Knob(
             name="backend",

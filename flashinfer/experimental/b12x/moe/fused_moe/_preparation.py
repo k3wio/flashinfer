@@ -13,6 +13,7 @@ from types import MappingProxyType
 import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import effective_cooperative_sms, get_active_sm_count
@@ -142,8 +143,14 @@ def _control_snapshot(
     a4_prefill: bool | None = None,
     *,
     a4_prefill_terms_override: int | None = None,
+    w4a16_small_m_occupancy_override: int | None = None,
 ) -> FrozenMapping:
     """Capture host controls once while declaring the immutable query."""
+    if w4a16_small_m_occupancy_override is not None:
+        if type(w4a16_small_m_occupancy_override) is not int:
+            raise TypeError("w4a16_small_m_occupancy must be an integer (1 or 2)")
+        if w4a16_small_m_occupancy_override not in (1, 2):
+            raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
     from . import _impl
     from b12x.moe._shared.kernels.w4a16.host import (
         prefill_fused_sum_enabled,
@@ -180,7 +187,11 @@ def _control_snapshot(
             if roofline_on
             else "w2a16",
             "trellis_decode_table": trellis_decode_table(),
-            "w4a16_small_m_occupancy": _w4a16_small_m_occupancy(),
+            "w4a16_small_m_occupancy": (
+                int(w4a16_small_m_occupancy_override)
+                if w4a16_small_m_occupancy_override is not None
+                else _w4a16_small_m_occupancy()
+            ),
             "w4a16_fp32_topk_weights": _FP32_TOPK_WEIGHTS,
             "w4a16_a4_prefill_enabled": a4_enabled,
             "w4a16_a4_prefill_terms": resolved_a4_terms,
@@ -1240,6 +1251,12 @@ def _program_carriers(
                 planned_tile_m=dynamic["planned_tile_m"],
                 mma_warps=dynamic["mma_warps"],
                 materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
+                use_pdl=bool(
+                    dynamic["external_route_plan"]
+                    and plan.quant_mode == "nvfp4"
+                    and plan.activation == "silu"
+                    and get_sm_version(plan.device) >= 120
+                ),
             )
             launches.append(launch)
         if caps.output_layout == "routes":
@@ -1747,6 +1764,12 @@ def plan(
             raise TypeError("a4_prefill_terms must be an integer (1 or 2)")
         if a4_terms_override not in (1, 2):
             raise ValueError("a4_prefill_terms must be 1 or 2")
+    w4a16_small_m_occupancy_override = invocation.get("w4a16_small_m_occupancy")
+    if w4a16_small_m_occupancy_override is not None:
+        if type(w4a16_small_m_occupancy_override) is not int:
+            raise TypeError("w4a16_small_m_occupancy must be an integer (1 or 2)")
+        if w4a16_small_m_occupancy_override not in (1, 2):
+            raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
     if activation_mode is not None:
         if invocation.get("a4_prefill") is True or a4_terms_override is not None:
             raise ValueError(
@@ -1756,6 +1779,7 @@ def plan(
     controls = _control_snapshot(
         experts.plan.activation.a4_prefill,
         a4_prefill_terms_override=a4_terms_override,
+        w4a16_small_m_occupancy_override=w4a16_small_m_occupancy_override,
     )
     if a4_terms_override is not None and (
         invocation.get("a4_prefill") is False
@@ -2147,7 +2171,12 @@ def _dynamic_route_plan_payloads(plan, caps):
                 )
         return tuple(payloads)
     return tuple(
-        {"num_experts": int(plan.weight_E), "tile_m": tile, "ids_dtype": ids_dtype}
+        {
+            "num_experts": int(plan.weight_E),
+            "tile_m": tile,
+            "ids_dtype": ids_dtype,
+            "use_pdl": bool(plan.quant_mode == "nvfp4" and plan.activation == "silu"),
+        }
         for tile in tiles
         for ids_dtype in ("int32", "int64")
     )
@@ -2233,6 +2262,7 @@ def compile_dynamic_route_plan(payload, ordinal):
                 )
         return tuple(compiled)
     rows = _impl._DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS
+    use_pdl = bool(payload.get("use_pdl", False) and get_sm_version(ordinal) >= 120)
     with torch.cuda.device(ordinal):
         return _impl._dynamic_route_plan_kernel.warmup(
             MockTensor(ids_dtype, (rows,)),
@@ -2246,8 +2276,10 @@ def compile_dynamic_route_plan(payload, ordinal):
             NUM_EXPERTS=num_experts,
             TILE_M=tile_m,
             BLOCK_E=block_e,
-            BLOCK_ROUTES=rows,
+            BLOCK_ROUTES=_impl._DYNAMIC_EXTERNAL_ROUTE_PLAN_BLOCK_ROUTES,
+            USE_PDL=use_pdl,
             num_warps=8,
+            launch_pdl=use_pdl,
             grid=(1,),
         )
 
@@ -2263,6 +2295,7 @@ def compile_route_topk(query_payload, ordinal):
     ROUTE_TUNING.validate_query(query, None)
     block_e = triton.next_power_of_2(query.num_experts)
     topk_block = triton.next_power_of_2(query.top_k)
+    use_pdl = get_sm_version(ordinal) >= 120
     with torch.cuda.device(ordinal):
         return _route_topk_kernel.warmup(
             getattr(torch, query.logits_dtype),
@@ -2290,6 +2323,7 @@ def compile_route_topk(query_payload, ordinal):
             HAS_CORRECTION_BIAS=query.has_correction_bias,
             HAS_IMAGE_BIAS=query.has_image_correction_bias,
             HAS_VALID_TOKENS=query.has_valid_tokens,
+            USE_PDL=use_pdl,
             num_warps=4 if block_e <= 512 else 8,
             grid=(query.num_tokens,),
         )

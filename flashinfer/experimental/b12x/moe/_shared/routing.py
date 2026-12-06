@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
+import triton.language.extra.cuda as tl_cuda
 import triton.language.extra.cuda.libdevice as libdevice
 import torch
+
+from b12x._lib.intrinsics.arch import get_sm_version
 
 
 @triton.jit
@@ -142,6 +145,7 @@ def _route_topk_kernel(
     HAS_CORRECTION_BIAS: tl.constexpr,
     HAS_IMAGE_BIAS: tl.constexpr,
     HAS_VALID_TOKENS: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     topk_offsets = tl.arange(0, TOPK_BLOCK)
@@ -158,6 +162,8 @@ def _route_topk_kernel(
                 0.0,
                 topk_mask,
             )
+            if USE_PDL:
+                tl_cuda.gdc_launch_dependents()
             return
 
     topk_logits, topk_ids, topk_weights = _route_topk_values(
@@ -191,6 +197,8 @@ def _route_topk_kernel(
         topk_weights,
         mask=topk_mask,
     )
+    if USE_PDL:
+        tl_cuda.gdc_launch_dependents()
 
 
 def route_topk(
@@ -299,6 +307,7 @@ def route_topk(
         num_experts,
         num_valid_tokens,
     )
+    use_pdl = get_sm_version(router_logits.device) >= 120
     if _launcher is not None:
         # Compiled Triton launchers take the full positional source signature.
         _launcher[(num_tokens, 1, 1)](
@@ -311,6 +320,7 @@ def route_topk(
             correction_bias is not None,
             image_correction_bias is not None and image_mask is not None,
             num_valid_tokens is not None,
+            use_pdl,
         )
         return
     _route_topk_kernel[(num_tokens,)](
@@ -323,6 +333,7 @@ def route_topk(
         HAS_CORRECTION_BIAS=correction_bias is not None,
         HAS_IMAGE_BIAS=image_correction_bias is not None and image_mask is not None,
         HAS_VALID_TOKENS=num_valid_tokens is not None,
+        USE_PDL=use_pdl,
         num_warps=4 if block_e <= 512 else 8,
     )
 
