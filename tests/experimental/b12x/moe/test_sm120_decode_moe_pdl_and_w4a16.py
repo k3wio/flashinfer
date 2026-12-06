@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import ast
 from dataclasses import replace
-import inspect
-from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from b12x._lib.compile_plan import load_programs
+from b12x._lib.compile_plan import load_programs, program_keys
+from b12x._lib.program_cache import PreparationProgramCache
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.moe import fused_moe
 from b12x.moe._shared.kernels.dynamic import kernel as dynamic_kernel_module
@@ -35,6 +33,39 @@ from .test_w4a16_csf_tp6 import _logical_scales, _planes, _swizzled
 from .test_w4a16_route_pack import _expected_route_pack
 from ..conftest import require_b12x
 
+_BASE_QWEN_QUERY = _tuning.MoeDecodeQuery(
+    quant_mode="nvfp4",
+    quant_modes=("nvfp4",),
+    source_format="modelopt_nvfp4",
+    activation="silu",
+    num_experts=512,
+    hidden_size=2560,
+    intermediate_size=320,
+    top_k=10,
+    num_tokens=1,
+    routed_rows=10,
+    io_dtype="bfloat16",
+    output_layout="token",
+    deterministic_output=False,
+    shared_input_scales=True,
+    csf_inline_scales=False,
+    weight_layouts=("modelopt",),
+    controls=FrozenMapping(),
+    route_num_experts=0,
+    route_logits_dtype=None,
+    apply_router_weight_on_input=False,
+    collect_activation_amax=False,
+    swiglu_limit=None,
+    swiglu_alpha=None,
+    swiglu_beta=None,
+    w13_layout="w13",
+    w4a16_weight_layout=None,
+    w4a16_scale_format=None,
+    w4a16_block_size_m=None,
+    fast_math=False,
+    numerical_recipe=None,
+)
+
 
 def _qwen_nvfp4_query(
     *,
@@ -45,37 +76,15 @@ def _qwen_nvfp4_query(
     deterministic_output: bool = False,
     csf_inline_scales: bool = False,
 ) -> _tuning.MoeDecodeQuery:
-    return _tuning.MoeDecodeQuery(
-        quant_mode="nvfp4",
-        quant_modes=("nvfp4",),
-        source_format="modelopt_nvfp4",
-        activation="silu",
+    return replace(
+        _BASE_QWEN_QUERY,
         num_experts=num_experts,
-        hidden_size=2560,
         intermediate_size=intermediate_size,
         top_k=top_k,
         num_tokens=num_tokens,
         routed_rows=num_tokens * top_k,
-        io_dtype="bfloat16",
-        output_layout="token",
         deterministic_output=deterministic_output,
-        shared_input_scales=True,
         csf_inline_scales=csf_inline_scales,
-        weight_layouts=("modelopt",),
-        controls=FrozenMapping(),
-        route_num_experts=0,
-        route_logits_dtype=None,
-        apply_router_weight_on_input=False,
-        collect_activation_amax=False,
-        swiglu_limit=None,
-        swiglu_alpha=None,
-        swiglu_beta=None,
-        w13_layout="w13",
-        w4a16_weight_layout=None,
-        w4a16_scale_format=None,
-        w4a16_block_size_m=None,
-        fast_math=False,
-        numerical_recipe=None,
     )
 
 
@@ -87,37 +96,25 @@ def _qwen_w4a16_csf_query(
     intermediate_size: int = 320,
     controls: FrozenMapping = FrozenMapping(),
 ) -> _tuning.MoeDecodeQuery:
-    return _tuning.MoeDecodeQuery(
+    return replace(
+        _BASE_QWEN_QUERY,
         quant_mode="w4a16",
         quant_modes=("w4a16",),
-        source_format="modelopt_nvfp4",
-        activation="silu",
         num_experts=num_experts,
-        hidden_size=2560,
         intermediate_size=intermediate_size,
         top_k=top_k,
         num_tokens=num_tokens,
         routed_rows=num_tokens * top_k,
-        io_dtype="bfloat16",
-        output_layout="token",
-        deterministic_output=False,
         shared_input_scales=False,
         csf_inline_scales=True,
         weight_layouts=("mma_packed",),
         controls=controls,
         route_num_experts=num_experts,
-        route_logits_dtype=None,
-        apply_router_weight_on_input=False,
-        collect_activation_amax=False,
-        swiglu_limit=None,
         swiglu_alpha=1.0,
         swiglu_beta=0.0,
-        w13_layout="w13",
         w4a16_weight_layout="packed",
         w4a16_scale_format="e4m3_k16",
-        w4a16_block_size_m=None,
         fast_math=True,
-        numerical_recipe=None,
     )
 
 
@@ -316,7 +313,9 @@ def test_dynamic_workspace_packs_launch_control_words_contiguously() -> None:
         assert spec.shape == (1,)
 
 
-def test_dynamic_kernel_pdl_contract_and_ast() -> None:
+def test_dynamic_kernel_pdl_contract() -> None:
+    # AST wait-ordering contract for dynamic/kernel.py lives in
+    # test_sm120_decode_pdl.py::test_pdl_ast_contract_all_decode_kernels.
     with pytest.raises(ValueError, match="external_route_plan"):
         dynamic_kernel_module.MoEDynamicKernelBackend(
             sf_vec_size=16,
@@ -325,22 +324,114 @@ def test_dynamic_kernel_pdl_contract_and_ast() -> None:
             use_pdl=True,
         )
 
-    src = Path(inspect.getfile(dynamic_kernel_module)).read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    assert any(
-        isinstance(node, ast.keyword) and node.arg == "use_pdl"
-        for node in ast.walk(tree)
+
+def test_dynamic_pdl_kill_switch_and_compile_cache_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    monkeypatch.delenv("B12X_W4A8_COMPACT_PDL", raising=False)
+    assert (
+        _impl._dynamic_pdl_enabled(
+            torch.device("cpu"),
+            external_route_plan=True,
+            quant_mode="nvfp4",
+            activation="silu",
+        )
+        is False
     )
-    assert any(
-        isinstance(node, ast.Attribute) and node.attr == "griddepcontrol_wait"
-        for node in ast.walk(tree)
+
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 90)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    assert (
+        _impl._dynamic_pdl_enabled(
+            0, external_route_plan=True, quant_mode="nvfp4", activation="silu"
+        )
+        is False
     )
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.For, ast.While)):
-            assert not any(
-                isinstance(child, ast.Attribute) and child.attr == "griddepcontrol_wait"
-                for child in ast.walk(node)
-            ), f"griddepcontrol_wait() must not sit inside loop at line {node.lineno}"
+
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    assert (
+        _impl._dynamic_pdl_enabled(
+            0, external_route_plan=True, quant_mode="nvfp4", activation="silu"
+        )
+        is True
+    )
+    assert (
+        _impl._dynamic_pdl_enabled(
+            0, external_route_plan=False, quant_mode="nvfp4", activation="silu"
+        )
+        is False
+    )
+    assert (
+        _impl._dynamic_pdl_enabled(
+            0, external_route_plan=True, quant_mode="w4a8_mx", activation="silu"
+        )
+        is False
+    )
+    assert (
+        _impl._dynamic_pdl_enabled(
+            0, external_route_plan=True, quant_mode="nvfp4", activation="relu2"
+        )
+        is False
+    )
+
+    for off_val in ("0", "false", "off"):
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", off_val)
+        assert (
+            _impl._dynamic_pdl_enabled(
+                0, external_route_plan=True, quant_mode="nvfp4", activation="silu"
+            )
+            is False
+        )
+        assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (
+            False,
+            False,
+        )
+
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (False, True)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (True, True)
+
+    warmup_kwargs: list[dict[str, object]] = []
+
+    def _fake_warmup(*_args, **kwargs):
+        warmup_kwargs.append(kwargs)
+        return (kwargs["USE_PDL"], kwargs["launch_pdl"])
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: nullcontext())
+    monkeypatch.setattr(
+        _impl, "_dynamic_route_plan_kernel", SimpleNamespace(warmup=_fake_warmup)
+    )
+    payload = {
+        "num_experts": 64,
+        "tile_m": 16,
+        "ids_dtype": "int32",
+        "use_pdl": True,
+    }
+    with PreparationProgramCache().activate():
+        monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+        entry_default = _preparation.compile_dynamic_route_plan(payload, 0)
+        assert entry_default == (True, True)
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+        assert _preparation.compile_dynamic_route_plan(payload, 0) is entry_default
+
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+        entry_off = _preparation.compile_dynamic_route_plan(payload, 0)
+        assert entry_off == (False, False)
+        assert entry_off is not entry_default
+        assert _preparation.compile_dynamic_route_plan(payload, 0) is entry_off
+        assert len(warmup_kwargs) == 2
+
+        # Ineligible payloads stay USE_PDL=False regardless of B12X_SM120_CONSUMER_PDL.
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+        assert _preparation.compile_dynamic_route_plan(
+            {**payload, "use_pdl": False}, 0
+        ) == (False, False)
 
 
 @pytest.mark.parametrize("live_routes", [0, 1, 7, 255, 256, 257, 640, 2560, 4096])
@@ -892,28 +983,19 @@ def test_w4a16_decode_inline_csf_occupancy_and_fp32_sum_parity(
         graph.reset()
 
 
-@pytest.mark.parametrize(
-    "tokens,topk,tile_m,planner",
-    [
-        (1, 10, None, "internal"),
-        (4, 10, None, "internal"),
-        (6, 10, 16, "triton"),
-        (8, 10, 16, "triton"),
-        (16, 10, 16, "triton"),
-        (32, 10, 16, "triton"),
-        (64, 10, 16, "triton"),
-        (256, 10, 16, "triton"),
-    ],
-)
-def test_nvfp4_pdl_route_plan_compile_and_poison_replay_parity(
-    tokens: int, topk: int, tile_m: int | None, planner: str
-) -> None:
-    device = require_b12x()
-    hidden, intermediate = 512, 320
-    num_experts = 64 if tokens == 256 else 32
+def _make_nvfp4_pdl_fixture(
+    device: torch.device,
+    *,
+    tokens: int,
+    topk: int,
+    num_experts: int,
+    hidden: int = 512,
+    intermediate: int = 320,
+    seed: int = 921,
+):
     weights = _make_nvfp4_weights(
         device,
-        seed=921,
+        seed=seed,
         num_experts=num_experts,
         hidden_size=hidden,
         intermediate_size=intermediate,
@@ -930,35 +1012,16 @@ def test_nvfp4_pdl_route_plan_compile_and_poison_replay_parity(
     inputs = _make_inputs(
         device,
         m=tokens,
-        seed=922 + tokens,
+        seed=seed + 1 + tokens,
         route_shift=0,
         num_experts=num_experts,
         hidden_size=hidden,
         topk=topk,
     )
-    gen = torch.Generator(device="cpu").manual_seed(923 + tokens)
+    gen = torch.Generator(device="cpu").manual_seed(seed + 2 + tokens)
     router_logits = torch.randn((tokens, num_experts), generator=gen).to(
         dtype=torch.bfloat16, device=device
     )
-    selected_logits = torch.empty((tokens, topk), dtype=torch.float32, device=device)
-    topk_ids = torch.empty((tokens, topk), dtype=torch.int32, device=device)
-    topk_weights = torch.empty((tokens, topk), dtype=torch.float32, device=device)
-    route_plan = fused_moe.plan_route_topk(
-        fused_moe.RouteTopKInvocation(
-            num_tokens=tokens,
-            num_experts=num_experts,
-            top_k=topk,
-            logits_dtype="bfloat16",
-            score_func="softmax",
-            renormalize=True,
-            routed_scaling_factor=1.0,
-            logits_row_stride=num_experts,
-            topk_row_stride=topk,
-            ids_row_stride=topk,
-            weights_row_stride=topk,
-        )
-    )
-
     weight_plan = fused_moe.plan_weights(
         source=fused_moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
         activation=fused_moe.ActivationSpec(
@@ -984,6 +1047,59 @@ def test_nvfp4_pdl_route_plan_compile_and_poison_replay_parity(
             immutable_input_scales=True,
         ),
     )
+    return weights, inputs, router_logits, experts
+
+
+def _nvfp4_route_plan(tokens: int, num_experts: int, topk: int):
+    return fused_moe.plan_route_topk(
+        fused_moe.RouteTopKInvocation(
+            num_tokens=tokens,
+            num_experts=num_experts,
+            top_k=topk,
+            logits_dtype="bfloat16",
+            score_func="softmax",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            logits_row_stride=num_experts,
+            topk_row_stride=topk,
+            ids_row_stride=topk,
+            weights_row_stride=topk,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "tokens,topk,tile_m,planner",
+    [
+        (1, 10, None, "internal"),
+        (4, 10, None, "internal"),
+        (6, 10, 16, "triton"),
+        (8, 10, 16, "triton"),
+        (16, 10, 16, "triton"),
+        (32, 10, 16, "triton"),
+        (64, 10, 16, "triton"),
+        (256, 10, 16, "triton"),
+    ],
+)
+def test_nvfp4_pdl_route_plan_compile_and_poison_replay_parity(
+    tokens: int, topk: int, tile_m: int | None, planner: str
+) -> None:
+    device = require_b12x()
+    hidden, intermediate = 512, 320
+    num_experts = 64 if tokens == 256 else 32
+    weights, inputs, router_logits, experts = _make_nvfp4_pdl_fixture(
+        device,
+        tokens=tokens,
+        topk=topk,
+        num_experts=num_experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        seed=921,
+    )
+    selected_logits = torch.empty((tokens, topk), dtype=torch.float32, device=device)
+    topk_ids = torch.empty((tokens, topk), dtype=torch.int32, device=device)
+    topk_weights = torch.empty((tokens, topk), dtype=torch.float32, device=device)
+    route_plan = _nvfp4_route_plan(tokens, num_experts, topk)
     if tile_m is None:
         config = fused_moe.MoeDecodeConfig(
             backend="micro",
@@ -1107,3 +1223,218 @@ def test_nvfp4_pdl_route_plan_compile_and_poison_replay_parity(
                 max_normalized_rmse=0.03 if tile_m is None else 0.015,
             )
         graph.reset()
+
+
+def test_nvfp4_dynamic_pdl_kill_switch_parity_and_cache_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B12X_SM120_CONSUMER_PDL=0 disables consumer PDL, isolates caches, and preserves parity."""
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device)[0] < 12:
+        pytest.skip("SM120+ required for PDL")
+    ordinal = int(device.index or 0)
+    tokens, topk, num_experts, hidden, intermediate = 8, 10, 32, 512, 320
+
+    payload = {
+        "num_experts": num_experts,
+        "tile_m": 16,
+        "ids_dtype": "int32",
+        "use_pdl": True,
+    }
+    with PreparationProgramCache().activate():
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+        route_prog_on = _preparation.compile_dynamic_route_plan(payload, ordinal)
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+        route_prog_off = _preparation.compile_dynamic_route_plan(payload, ordinal)
+    assert route_prog_on is not route_prog_off
+    assert program_keys(route_prog_on) != program_keys(route_prog_off)
+
+    weights, inputs, router_logits, experts = _make_nvfp4_pdl_fixture(
+        device,
+        tokens=tokens,
+        topk=topk,
+        num_experts=num_experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        seed=951,
+    )
+    config = fused_moe.MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="triton",
+        max_active_clusters=None,
+        dynamic_tile_m=16,
+        dynamic_route_mode="grouped",
+        nvfp4_share_input=True,
+    )
+    orig_get_dynamic = _impl._get_dynamic_kernel
+    orig_launch_triton = _impl.launch_triton
+
+    def _run_mode(pdl_env: str):
+        expected = pdl_env == "1"
+        dyn_calls: list[tuple[bool, object]] = []
+        route_calls: list[tuple[bool, bool]] = []
+
+        def _spy_get_dynamic(*args, **kwargs):
+            result = orig_get_dynamic(*args, **kwargs)
+            dyn_calls.append((bool(kwargs.get("use_pdl", False)), result[0]))
+            return result
+
+        def _spy_launch_triton(kernel, grid, *args, **kwargs):
+            if kernel is _impl._dynamic_route_plan_kernel:
+                route_calls.append(
+                    (
+                        bool(kwargs.get("USE_PDL", False)),
+                        bool(kwargs.get("launch_pdl", False)),
+                    )
+                )
+            return orig_launch_triton(kernel, grid, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setenv("B12X_SM120_CONSUMER_PDL", pdl_env)
+            mp.setattr(_impl, "_get_dynamic_kernel", _spy_get_dynamic)
+            mp.setattr(_impl, "launch_triton", _spy_launch_triton)
+            selected_logits = torch.empty(
+                (tokens, topk), dtype=torch.float32, device=device
+            )
+            topk_ids = torch.empty((tokens, topk), dtype=torch.int32, device=device)
+            topk_weights = torch.empty(
+                (tokens, topk), dtype=torch.float32, device=device
+            )
+            route_plan = _nvfp4_route_plan(tokens, num_experts, topk)
+            plan = fused_moe.plan_execution(
+                experts=experts,
+                capacity=fused_moe.ExecutionCapacity(max_tokens=tokens, top_k=topk),
+                invocation={"fast_math": False},
+                override=config,
+            )
+
+            def _prepare_moe(state):
+                sc = tuple(
+                    torch.empty(spec.shape, dtype=spec.dtype, device=device)
+                    for spec in state.scratch.scratch_specs()
+                )
+                out = torch.empty_like(inputs.a)
+                bd = state.bind(
+                    a=inputs.a,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    scratch=sc,
+                    output=out,
+                    input_scales_static=True,
+                )
+                return PreparedCall(run=bd.run, output=out, owners=(bd, sc))
+
+            with PreparationSession(
+                device=device, autotune=False, compile_workers=0
+            ) as session:
+                session.prepare(
+                    (
+                        route_plan.request(
+                            name="route",
+                            prepare_call=lambda st: PreparedCall(
+                                run=lambda: st.run(
+                                    router_logits,
+                                    selected_logits,
+                                    topk_ids,
+                                    topk_weights,
+                                )
+                            ),
+                        ),
+                        plan.request(name="moe", prepare_call=_prepare_moe),
+                    )
+                )
+                scratch = tuple(
+                    torch.empty(spec.shape, dtype=spec.dtype, device=device)
+                    for spec in plan.scratch_specs()
+                )
+                output = torch.empty_like(inputs.a)
+                binding = fused_moe.bind(
+                    plan,
+                    a=inputs.a,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    scratch=scratch,
+                    output=output,
+                    input_scales_static=True,
+                )
+
+                def step():
+                    fused_moe.route_topk(
+                        route_plan,
+                        router_logits,
+                        selected_logits,
+                        topk_ids,
+                        topk_weights,
+                    )
+                    fused_moe.run(binding=binding)
+
+                step()
+                torch.cuda.synchronize(device)
+                assert dyn_calls and all(flag is expected for flag, _ in dyn_calls)
+                assert route_calls and all(
+                    pair == (expected, expected) for pair in route_calls
+                )
+                compiled_kernel = dyn_calls[-1][1]
+
+                graph = torch.cuda.CUDAGraph()
+                with session.capture(), torch.cuda.graph(graph):
+                    step()
+                session.freeze()
+
+                for _ in range(2):
+                    output.fill_(float("nan"))
+                    before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                    graph.replay()
+                    torch.cuda.synchronize(device)
+                    assert (
+                        torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                        == before
+                    )
+                    assert torch.isfinite(output).all()
+                graph.reset()
+                return (
+                    output.clone(),
+                    topk_ids.clone(),
+                    topk_weights.clone(),
+                    compiled_kernel,
+                )
+
+    out_on, ids_on, weights_on, compiled_on = _run_mode("1")
+    out_off, ids_off, weights_off, compiled_off = _run_mode("0")
+    assert compiled_on is not compiled_off
+    assert program_keys(compiled_on) != program_keys(compiled_off)
+    assert torch.equal(ids_off, ids_on)
+    assert torch.equal(weights_off, weights_on)
+
+    reference = moe_reference_nvfp4(
+        inputs.a,
+        weights.w1_fp4,
+        weights.w1_scale,
+        weights.w1_alpha,
+        weights.w2_fp4,
+        weights.w2_scale,
+        weights.w2_alpha,
+        weights.a1_scale,
+        weights.a2_scale,
+        ids_on,
+        weights_on,
+        num_experts,
+        hidden,
+        intermediate,
+        quant_scale_math="dynamic_precise",
+    )
+    for label, out in (("pdl=1", out_on), ("pdl=0", out_off)):
+        _assert_oracle(
+            out,
+            reference,
+            context=f"kill-switch-{label}",
+            min_cos=0.9999,
+            max_normalized_rmse=0.015,
+        )
+    _assert_oracle(
+        out_off,
+        out_on.float(),
+        context="kill-switch-pdl0-vs-pdl1",
+        min_cos=0.9999,
+        max_normalized_rmse=0.01,
+    )

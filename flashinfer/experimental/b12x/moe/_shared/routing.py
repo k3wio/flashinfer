@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
-import triton.language.extra.cuda as tl_cuda
 import triton.language.extra.cuda.libdevice as libdevice
 import torch
 
@@ -163,7 +162,7 @@ def _route_topk_kernel(
                 topk_mask,
             )
             if USE_PDL:
-                tl_cuda.gdc_launch_dependents()
+                tl.extra.cuda.gdc_launch_dependents()
             return
 
     topk_logits, topk_ids, topk_weights = _route_topk_values(
@@ -198,7 +197,7 @@ def _route_topk_kernel(
         mask=topk_mask,
     )
     if USE_PDL:
-        tl_cuda.gdc_launch_dependents()
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def route_topk(

@@ -43,7 +43,9 @@ Session preparation can fix this choice with
 `plan_execution(invocation=FrozenMapping({"a4_prefill": False}))` for A16 or
 `True` for A4 prefill, and may pass `"a4_prefill_terms": 1` or `2` (default `1`
 for explicit `ActivationSpec.a4_prefill=True`) to select single- or two-plane
-residual activation quantization without environment controls. The declared choice
+residual activation quantization or `"w4a16_small_m_occupancy": 1` or `2`
+(defaulting to `B12X_W4A16_SMALL_M_OCCUPANCY`, `1` when unset) to select the
+W4A16 small-M resident CTA occupancy per SM without environment controls. The declared choice
 participates in the tuning query
 and compilation identity. Binding inherits it when the argument is omitted;
 an explicit conflicting choice is rejected. An A16 declaration can tune both

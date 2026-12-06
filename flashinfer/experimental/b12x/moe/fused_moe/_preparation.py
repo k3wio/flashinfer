@@ -1251,11 +1251,11 @@ def _program_carriers(
                 planned_tile_m=dynamic["planned_tile_m"],
                 mma_warps=dynamic["mma_warps"],
                 materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
-                use_pdl=bool(
-                    dynamic["external_route_plan"]
-                    and plan.quant_mode == "nvfp4"
-                    and plan.activation == "silu"
-                    and get_sm_version(plan.device) >= 120
+                use_pdl=_impl._dynamic_pdl_enabled(
+                    plan.device,
+                    external_route_plan=dynamic["external_route_plan"],
+                    quant_mode=plan.quant_mode,
+                    activation=plan.activation,
                 ),
             )
             launches.append(launch)
@@ -1336,7 +1336,10 @@ def _fused_moe_pdl_key(
     query_payload, config_payload, weight_payload, scale_counts, ordinal
 ):
     del query_payload, config_payload, weight_payload, scale_counts
-    return sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL")
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
+        sm120_consumer_pdl_enabled(ordinal, default=True),
+    )
 
 
 @program_cache(scope="preparation", context_key=_fused_moe_pdl_key)
@@ -1764,12 +1767,6 @@ def plan(
             raise TypeError("a4_prefill_terms must be an integer (1 or 2)")
         if a4_terms_override not in (1, 2):
             raise ValueError("a4_prefill_terms must be 1 or 2")
-    w4a16_small_m_occupancy_override = invocation.get("w4a16_small_m_occupancy")
-    if w4a16_small_m_occupancy_override is not None:
-        if type(w4a16_small_m_occupancy_override) is not int:
-            raise TypeError("w4a16_small_m_occupancy must be an integer (1 or 2)")
-        if w4a16_small_m_occupancy_override not in (1, 2):
-            raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
     if activation_mode is not None:
         if invocation.get("a4_prefill") is True or a4_terms_override is not None:
             raise ValueError(
@@ -1779,7 +1776,7 @@ def plan(
     controls = _control_snapshot(
         experts.plan.activation.a4_prefill,
         a4_prefill_terms_override=a4_terms_override,
-        w4a16_small_m_occupancy_override=w4a16_small_m_occupancy_override,
+        w4a16_small_m_occupancy_override=invocation.get("w4a16_small_m_occupancy"),
     )
     if a4_terms_override is not None and (
         invocation.get("a4_prefill") is False
@@ -2175,14 +2172,23 @@ def _dynamic_route_plan_payloads(plan, caps):
             "num_experts": int(plan.weight_E),
             "tile_m": tile,
             "ids_dtype": ids_dtype,
-            "use_pdl": bool(plan.quant_mode == "nvfp4" and plan.activation == "silu"),
+            "use_pdl": _impl._dynamic_pdl_supported(
+                external_route_plan=True,
+                quant_mode=plan.quant_mode,
+                activation=plan.activation,
+            ),
         }
         for tile in tiles
         for ids_dtype in ("int32", "int64")
     )
 
 
-@program_cache(scope="preparation")
+def _dynamic_route_plan_pdl_key(payload, ordinal):
+    del payload
+    return sm120_consumer_pdl_enabled(ordinal, default=True)
+
+
+@program_cache(scope="preparation", context_key=_dynamic_route_plan_pdl_key)
 def compile_dynamic_route_plan(payload, ordinal):
     """Compile the Triton route-plan program for one dynamic MoE launch."""
     from triton.runtime.jit import MockTensor
@@ -2262,7 +2268,10 @@ def compile_dynamic_route_plan(payload, ordinal):
                 )
         return tuple(compiled)
     rows = _impl._DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS
-    use_pdl = bool(payload.get("use_pdl", False) and get_sm_version(ordinal) >= 120)
+    use_pdl = bool(
+        payload.get("use_pdl", False)
+        and sm120_consumer_pdl_enabled(ordinal, default=True)
+    )
     with torch.cuda.device(ordinal):
         return _impl._dynamic_route_plan_kernel.warmup(
             MockTensor(ids_dtype, (rows,)),

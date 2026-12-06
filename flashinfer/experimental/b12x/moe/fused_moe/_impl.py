@@ -20,14 +20,13 @@ import cutlass
 import cutlass.cute as cute
 import triton
 import triton.language as tl
-import triton.language.extra.cuda as tl_cuda
 import torch
 import torch.nn.functional as F
 from torch.profiler import record_function
 
 from b12x._lib.compile_plan import launch_triton, planning
-from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.program_cache import register_program_cache
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.compiler import (
     KernelCompileSpec,
     compile as b12x_compile,
@@ -2244,7 +2243,7 @@ def _dynamic_route_plan_kernel(
     tl.debug_barrier()
 
     if USE_PDL:
-        tl_cuda.gdc_wait()
+        tl.extra.cuda.gdc_wait()
 
     offs = tl.arange(0, BLOCK_ROUTES)
     base = 0
@@ -2269,7 +2268,7 @@ def _dynamic_route_plan_kernel(
     tl.store(expert_tile_base + experts, inclusive - tiles, mask=expert_mask)
     tl.store(expert_tile_base + NUM_EXPERTS, tl.sum(tiles, axis=0))
     if USE_PDL:
-        tl_cuda.gdc_launch_dependents()
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -2474,6 +2473,31 @@ def _dynamic_external_route_plan_supported(
         and not deterministic_output
         and _dynamic_work_source() in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
     )
+
+
+def _dynamic_pdl_supported(
+    *,
+    external_route_plan: bool,
+    quant_mode: str,
+    activation: str,
+) -> bool:
+    """Return whether a dynamic MoE specialization supports consumer PDL."""
+    return bool(external_route_plan and quant_mode == "nvfp4" and activation == "silu")
+
+
+def _dynamic_pdl_enabled(
+    device: int | torch.device | str,
+    *,
+    external_route_plan: bool,
+    quant_mode: str,
+    activation: str,
+) -> bool:
+    """Return whether consumer-side SM120 PDL is enabled for dynamic MoE."""
+    return _dynamic_pdl_supported(
+        external_route_plan=external_route_plan,
+        quant_mode=quant_mode,
+        activation=activation,
+    ) and sm120_consumer_pdl_enabled(device, default=True)
 
 
 def _w4a8_dynamic_materialized_enabled(
@@ -12422,9 +12446,11 @@ def _get_dynamic_kernel(
     work_source = _dynamic_work_source()
     use_pdl = bool(
         use_pdl
-        and external_route_plan
-        and quant_mode == "nvfp4"
-        and activation_spec.activation == "silu"
+        and _dynamic_pdl_supported(
+            external_route_plan=external_route_plan,
+            quant_mode=quant_mode,
+            activation=activation_spec.activation,
+        )
     )
     # Tile planner (same routed_rows as the scratch plan -> consistent choice).
     mma_tiler_mn = _select_dynamic_tile_mn(
@@ -12892,8 +12918,6 @@ def _get_dynamic_kernel(
 
 def _zero_launch_control(*tensors: torch.Tensor) -> None:
     """Zero volatile launch-control scalars in one DMA memset when adjacent."""
-    if not tensors:
-        return
     first = tensors[0]
     if (
         len(tensors) > 1
@@ -13214,11 +13238,11 @@ def _launch_dynamic_flat(
             blocks_per_sm=blocks_per_sm,
             reserve_sms=reserve_sms,
         )
-    use_pdl = bool(
-        external_route_plan
-        and quant_mode == "nvfp4"
-        and activation == "silu"
-        and get_sm_version(a.device) >= 120
+    use_pdl = _dynamic_pdl_enabled(
+        a.device,
+        external_route_plan=external_route_plan,
+        quant_mode=quant_mode,
+        activation=activation,
     )
     # Do not enlarge this grid beyond the measured resident count: the fused
     # kernel has a resident-grid barrier, so over-launching would deadlock.

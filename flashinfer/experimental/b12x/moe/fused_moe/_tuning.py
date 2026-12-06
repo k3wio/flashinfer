@@ -811,14 +811,26 @@ def validate_moe_decode_config(
             in {"materialized_queue", "persistent_grid"}
         )
         if not prequant_triton_ok:
+            from ._impl import (
+                _DYNAMIC_COMPACT_W4A8_EXTERNAL_ROUTE_PLAN_MAX_ROWS,
+                _DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS,
+            )
+
             if config.dynamic_tile_m != 16:
                 raise ValueError("the Triton route planner requires dynamic_tile_m=16")
             if not (
                 (
-                    (query.quant_mode == "nvfp4" and 0 < query.routed_rows <= 4096)
+                    (
+                        query.quant_mode == "nvfp4"
+                        and 0
+                        < query.routed_rows
+                        <= _DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS
+                    )
                     or (
                         _compact_w4a8_query(query)
-                        and 0 < query.routed_rows <= 256
+                        and 0
+                        < query.routed_rows
+                        <= _DYNAMIC_COMPACT_W4A8_EXTERNAL_ROUTE_PLAN_MAX_ROWS
                         and query.controls.get(
                             "dynamic_work_source", "materialized_queue"
                         )
