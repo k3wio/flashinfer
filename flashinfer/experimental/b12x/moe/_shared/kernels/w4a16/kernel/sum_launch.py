@@ -147,6 +147,7 @@ def compile_w4a16_topk_sum(
         use_expert_map=bool(use_expert_map),
         broadcast_svh=bool(broadcast_svh),
         apply_topk_weights=apply_topk_weights,
+        discard_input=bool(discard_input),
     )
     attach_programs(result, compiled)
     _SUM_CACHE[cache_key] = result
@@ -170,9 +171,15 @@ def _w4a16_topk_sum_launch_flat(
     expert_map: torch.Tensor | None = None,
     svh_table: torch.Tensor | None = None,
     launcher: W4A16TopKSumCompileResult | None = None,
+    allow_discard_input: bool = False,
 ) -> None:
     full_rotation = bool(full_rotation)
     intermediate_hadamard = bool(intermediate_hadamard)
+    if launcher is not None and launcher.discard_input and not allow_discard_input:
+        raise ValueError(
+            "prepared W4A16 top-k sum launcher discards fc2_out in L2; "
+            "pass allow_discard_input=True only when fc2_out is dead scratch"
+        )
     if route_expert_ids is None:
         raise ValueError("W4A16 top-k sum requires route_expert_ids")
     route_ids_dtype = route_expert_ids.dtype

@@ -617,10 +617,7 @@ class A4PackedPrefillGemm:
             if n_tile * Int32(2) + (chunk & Int32(1)) < Int32(
                 self.intermediate_size // 64
             ):
-                if cutlass.const_expr(l2_policy is not None):
-                    cp_async4_shared_global_l2hint(dst, src, l2_policy)
-                else:
-                    cp_async4_shared_global(dst, src)
+                cp_async4_shared_global(dst, src)
             else:
                 st_shared_v4_u32(dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
         else:
@@ -2261,6 +2258,7 @@ def run_w4a16_a4_prefill(
         route_expert_ids=topk_ids.view(-1),
         num_experts=launches.num_experts,
         launcher=launches.topk_sum[topk_ids.dtype],
+        allow_discard_input=True,
     )
     return output
 

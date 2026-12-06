@@ -2577,8 +2577,30 @@ def test_w4a16_topk_sum_discard_input_tiling_and_cache_key(monkeypatch):
     assert recorded[1][1].version == 11
     assert recorded[0][1].hash_key != recorded[1][1].hash_key
     assert recorded[0][1].json_key != recorded[1][1].json_key
+    assert res_keep.discard_input is False
+    assert res_disc.discard_input is True
+    assert res_disc_hit.discard_input is True
     assert res_keep.compiled is not res_disc.compiled
     assert res_disc_hit.compiled is res_disc.compiled
+
+    cpu_fc2 = torch.empty((1, 10, 2560), dtype=torch.bfloat16)
+    cpu_out = torch.empty((1, 2560), dtype=torch.bfloat16)
+    cpu_wts = torch.ones((1, 10), dtype=torch.float32)
+    cpu_ids = torch.zeros((1, 10), dtype=torch.int32)
+    with pytest.raises(ValueError, match="allow_discard_input=True"):
+        sum_launch._w4a16_topk_sum_launch_flat(
+            cpu_fc2,
+            cpu_out,
+            1,
+            10,
+            2560,
+            "bf16",
+            0,
+            num_experts=8,
+            topk_weights=cpu_wts,
+            route_expert_ids=cpu_ids,
+            launcher=res_disc,
+        )
 
 
 @pytest.mark.parametrize("hidden_size", [2560, 2304])
@@ -2637,7 +2659,7 @@ def test_w4a16_topk_sum_discard_input_edges(hidden_size, monkeypatch, tmp_path):
     )
     stream = torch.cuda.current_stream(device).cuda_stream
 
-    def _launch(launcher, fc2_buf, out_buf, route_ids):
+    def _launch(launcher, fc2_buf, out_buf, route_ids, *, allow_discard_input=False):
         _w4a16_topk_sum_launch_flat(
             fc2_buf,
             out_buf,
@@ -2650,6 +2672,7 @@ def test_w4a16_topk_sum_discard_input_edges(hidden_size, monkeypatch, tmp_path):
             topk_weights=weights,
             route_expert_ids=route_ids,
             launcher=launcher,
+            allow_discard_input=allow_discard_input,
         )
 
     # Non-destructive discard_input=False reference.
@@ -2660,16 +2683,26 @@ def test_w4a16_topk_sum_discard_input_edges(hidden_size, monkeypatch, tmp_path):
     )
     _launch(keep_launcher, values_keep, out_keep, ids)
 
+    # Launching a destructive launcher without allow_discard_input=True fails closed.
+    with pytest.raises(ValueError, match="allow_discard_input=True"):
+        _launch(disc_launcher, values_keep, out_keep, ids)
+
     # 128B-aligned discard_input=True path.
     values_disc = values.clone()
     assert values_disc.data_ptr() % 128 == 0
     out_disc = torch.full_like(out_keep, float("nan"))
-    _launch(disc_launcher, values_disc, out_disc, ids)
+    _launch(disc_launcher, values_disc, out_disc, ids, allow_discard_input=True)
 
     # All-invalid batch (n_act == 0 for every token -> exact zeros).
     all_invalid_ids = torch.full_like(ids, -1)
     out_zero = torch.full_like(out_keep, float("nan"))
-    _launch(disc_launcher, values.clone(), out_zero, all_invalid_ids)
+    _launch(
+        disc_launcher,
+        values.clone(),
+        out_zero,
+        all_invalid_ids,
+        allow_discard_input=True,
+    )
 
     # 4B-aligned (non-16B) output view with discard_input=True.
     out_backing = torch.full(
@@ -2684,7 +2717,7 @@ def test_w4a16_topk_sum_discard_input_edges(hidden_size, monkeypatch, tmp_path):
     out_4b = out_backing[out_shift : out_shift + rows * hidden_size].view(
         rows, hidden_size
     )
-    _launch(disc_launcher, values.clone(), out_4b, ids)
+    _launch(disc_launcher, values.clone(), out_4b, ids, allow_discard_input=True)
 
     # 32B-unaligned (% 128 == 32, % 16 == 0) input slice -> discard_ok == 0 fallback.
     fc2_backing = torch.empty(
@@ -2699,7 +2732,7 @@ def test_w4a16_topk_sum_discard_input_edges(hidden_size, monkeypatch, tmp_path):
     assert fc2_unaligned.data_ptr() % 16 == 0 and fc2_unaligned.data_ptr() % 128 == 32
     fc2_unaligned.copy_(values)
     out_unaligned = torch.full_like(out_keep, float("nan"))
-    _launch(disc_launcher, fc2_unaligned, out_unaligned, ids)
+    _launch(disc_launcher, fc2_unaligned, out_unaligned, ids, allow_discard_input=True)
 
     torch.cuda.synchronize(device)
 
@@ -2797,6 +2830,7 @@ def test_w4a16_topk_sum_discard_input_overlap_guard(monkeypatch, tmp_path):
         topk_weights=weights,
         route_expert_ids=ids_eq,
         launcher=disc_launcher,
+        allow_discard_input=True,
     )
     torch.cuda.synchronize(device)
     assert torch.equal(out_eq, ref_eq)
@@ -2824,6 +2858,7 @@ def test_w4a16_topk_sum_discard_input_overlap_guard(monkeypatch, tmp_path):
         topk_weights=weights,
         route_expert_ids=ids_hi,
         launcher=disc_launcher,
+        allow_discard_input=True,
     )
     torch.cuda.synchronize(device)
     assert torch.equal(out_hi, ref_hi)
@@ -2853,6 +2888,7 @@ def test_w4a16_topk_sum_discard_input_overlap_guard(monkeypatch, tmp_path):
         topk_weights=weights,
         route_expert_ids=ids_lo,
         launcher=disc_launcher,
+        allow_discard_input=True,
     )
     torch.cuda.synchronize(device)
     assert torch.equal(out_lo, ref_lo)
@@ -2864,8 +2900,9 @@ def test_w4a16_topk_sum_discard_input_overlap_guard(monkeypatch, tmp_path):
 def test_a4_prefill_discard_input_multi_replay_cuda_graph(
     hidden_size, monkeypatch, tmp_path
 ):
-    """5x CUDA-graph replay with fresh inputs and untouched intermediate_cache13
-    verifies FC2 cleanly overwrites L2-discarded scratch rows at H=2560 and odd-512 H=2304.
+    """5x CUDA-graph replay with fresh inputs without re-initializing intermediate_cache13
+    between replays verifies FC2 cleanly overwrites L2-discarded scratch rows at H=2560
+    and odd-512 H=2304.
     """
     pytest.importorskip("cutlass")
     pytest.importorskip("cuda.bindings.driver")
