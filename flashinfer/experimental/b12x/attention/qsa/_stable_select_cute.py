@@ -9,8 +9,6 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
@@ -31,12 +29,6 @@ _TYPES = (Float32, Int32, Int32, Int32, Float32, Float32, Int32)
 _WIDE_THREADS = 1024
 _COMPACT_THREADS = 256
 _WIDE_ROW_LIMIT = 128
-
-
-@dsl_user_op
-def _pointer_as_int64(pointer, offset, *, loc=None, ip=None) -> Int64:
-    element_pointer = pointer + offset
-    return Int64(llvm.ptrtoint(T.i64(), element_pointer.llvm_ptr, loc=loc, ip=ip))
 
 
 class _StableSelectionBody:
@@ -77,6 +69,26 @@ class _StableSelectionBody:
         return v0, v1, v2, v3
 
     @cute.jit
+    def _store_winner(
+        self,
+        destination: Int32,
+        column: Int32,
+        value: Float32,
+        group_offset: Int32,
+        carry: Int32,
+        base: Int64,
+        prior_ids: cute.Pointer,
+        values: cute.Pointer,
+        ids: cute.Pointer,
+    ):
+        global_id = group_offset + column - carry
+        if column < carry:
+            global_id = prior_ids[base + column.to(Int64)].to(Int32)
+        if cutlass.const_expr(not self.indices_only):
+            values[base + destination.to(Int64)] = value
+        ids[base + destination.to(Int64)] = global_id
+
+    @cute.jit
     def _emit_if_selected(
         self,
         is_greater: Boolean,
@@ -95,29 +107,39 @@ class _StableSelectionBody:
         ids: cute.Pointer,
     ):
         if is_greater:
-            gp_cur += Int32(1)
-            destination = gp_cur - Int32(1)
+            destination = gp_cur
             if cutlass.const_expr(self.input_order):
-                destination = gp_cur + cutlass.min(tp_cur, need) - Int32(1)
-            global_id = group_offset + column - carry
-            if column < carry:
-                global_id = prior_ids[base + column.to(Int64)].to(Int32)
-            if cutlass.const_expr(not self.indices_only):
-                values[base + destination.to(Int64)] = value
-            ids[base + destination.to(Int64)] = global_id
+                destination = gp_cur + cutlass.min(tp_cur, need)
+            gp_cur += Int32(1)
+            self._store_winner(
+                destination,
+                column,
+                value,
+                group_offset,
+                carry,
+                base,
+                prior_ids,
+                values,
+                ids,
+            )
         elif is_tie:
             tie_rank = tp_cur
             tp_cur += Int32(1)
             if tie_rank < need:
                 destination = total_greater + tie_rank
                 if cutlass.const_expr(self.input_order):
-                    destination = gp_cur + cutlass.min(tp_cur, need) - Int32(1)
-                global_id = group_offset + column - carry
-                if column < carry:
-                    global_id = prior_ids[base + column.to(Int64)].to(Int32)
-                if cutlass.const_expr(not self.indices_only):
-                    values[base + destination.to(Int64)] = value
-                ids[base + destination.to(Int64)] = global_id
+                    destination = gp_cur + tie_rank
+                self._store_winner(
+                    destination,
+                    column,
+                    value,
+                    group_offset,
+                    carry,
+                    base,
+                    prior_ids,
+                    values,
+                    ids,
+                )
         return gp_cur, tp_cur
 
     @cute.kernel
@@ -207,7 +229,7 @@ class _StableSelectionBody:
 
             # Each warp owns a contiguous span of 128-element tiles so threshold
             # ties retain earlier input positions while loading 16B vectors.
-            row_addr = _pointer_as_int64(scores, score_base)
+            row_addr = (scores + score_base).toint().to(Int64)
             row_aligned = (row_addr & Int64(15)) == Int64(0)
             tile_elems = Int32(128)
             tiles = (length + Int32(self.warps * 128 - 1)) // Int32(self.warps * 128)
@@ -427,9 +449,6 @@ class StableSelectionKernel:
     """
 
     def __init__(self, budget, input_order=False, indices_only=False):
-        self.budget = int(budget)
-        self.input_order = bool(input_order)
-        self.indices_only = bool(indices_only)
         self.wide = _StableSelectionBody(
             budget, input_order, indices_only, threads=_WIDE_THREADS
         )
@@ -448,11 +467,11 @@ class StableSelectionKernel:
     ):
         if rows <= Int32(_WIDE_ROW_LIMIT):
             self.wide.kernel(pointers, stride, group_offset).launch(
-                grid=(rows, 1, 1), block=(_WIDE_THREADS, 1, 1), stream=stream
+                grid=(rows, 1, 1), block=(self.wide.threads, 1, 1), stream=stream
             )
         else:
             self.compact.kernel(pointers, stride, group_offset).launch(
-                grid=(rows, 1, 1), block=(_COMPACT_THREADS, 1, 1), stream=stream
+                grid=(rows, 1, 1), block=(self.compact.threads, 1, 1), stream=stream
             )
 
 
@@ -480,7 +499,7 @@ def compile_stable_selection(budget, device, input_order=False, indices_only=Fal
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "attention.qsa.stable_selection",
-                7,
+                4,
                 compile_key,
             ),
         )

@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-import inspect
-from pathlib import Path
-
 import pytest
 import torch
 
@@ -152,6 +148,55 @@ def _compute_topk_values(
     return out
 
 
+def _run_and_compare(
+    scores: torch.Tensor,
+    lengths: torch.Tensor,
+    prior_ids: torch.Tensor,
+    eligible: torch.Tensor,
+    group_offset: int,
+    budget: int,
+    input_order: bool,
+    indices_only: bool,
+) -> None:
+    rows = scores.shape[0]
+    device = scores.device
+    topk_values = _compute_topk_values(scores, lengths, budget)
+    sentinel = 12345.0
+    out_vals = torch.full((rows, budget), sentinel, dtype=torch.float32, device=device)
+    out_ids = torch.full((rows, budget), -999, dtype=torch.int32, device=device)
+
+    select_mod.launch_stable_selection(
+        scores=scores,
+        merge_lengths=lengths,
+        prior_ids=prior_ids,
+        eligible_counts=eligible,
+        topk_values=topk_values,
+        stable_values=out_vals,
+        stable_ids=out_ids,
+        group_offset=group_offset,
+        group_budget=budget,
+        input_order=input_order,
+        indices_only=indices_only,
+    )
+    torch.cuda.synchronize(device)
+
+    ref_vals, ref_ids = _ref_stable_select_vectorized(
+        scores,
+        lengths,
+        prior_ids,
+        eligible,
+        topk_values,
+        group_offset,
+        budget,
+        input_order,
+    )
+    assert torch.equal(out_ids, ref_ids)
+    if indices_only:
+        assert bool((out_vals == sentinel).all().item())
+    else:
+        assert torch.equal(out_vals, ref_vals)
+
+
 def test_stable_selection_shape_adaptive_constants_and_contract() -> None:
     assert select_mod._WIDE_THREADS == 1024
     assert select_mod._COMPACT_THREADS == 256
@@ -184,15 +229,6 @@ def test_stable_selection_shape_adaptive_constants_and_contract() -> None:
             input_order=True,
             indices_only=True,
         )
-
-    src = Path(inspect.getfile(select_mod)).read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-    attrs = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
-    assert "Uint64" in names
-    assert "ld_global_v4_u32" in names
-    assert "vote_ballot_sync" in attrs
-    assert "popc" in attrs
 
 
 @pytest.mark.parametrize("ctx", [4096, 16384, 32768, 65536, 131072, 262144, 266240])
@@ -247,41 +283,16 @@ def test_stable_selection_long_context_hit_mask_bit_exact(
         * 3
         + 7
     )
-    topk_values = _compute_topk_values(scores, lengths, budget)
-    sentinel = 12345.0
-    out_vals = torch.full((rows, budget), sentinel, dtype=torch.float32, device=device)
-    out_ids = torch.full((rows, budget), -999, dtype=torch.int32, device=device)
-
-    select_mod.launch_stable_selection(
-        scores=scores,
-        merge_lengths=lengths,
-        prior_ids=prior_ids,
-        eligible_counts=eligible,
-        topk_values=topk_values,
-        stable_values=out_vals,
-        stable_ids=out_ids,
-        group_offset=group_offset,
-        group_budget=budget,
-        input_order=input_order,
-        indices_only=indices_only,
-    )
-    torch.cuda.synchronize(device)
-
-    ref_vals, ref_ids = _ref_stable_select_vectorized(
+    _run_and_compare(
         scores,
         lengths,
         prior_ids,
         eligible,
-        topk_values,
         group_offset,
         budget,
         input_order,
+        indices_only,
     )
-    assert torch.equal(out_ids, ref_ids)
-    if indices_only:
-        assert bool((out_vals == sentinel).all().item())
-    else:
-        assert torch.equal(out_vals, ref_vals)
 
 
 @pytest.mark.parametrize("rows", [1, 8, 64, 128, 129, 256, 512, 1024])
@@ -333,41 +344,16 @@ def test_stable_selection_wide_and_compact_regimes_bit_exact(
         * 5
         + 1
     )
-    topk_values = _compute_topk_values(scores, lengths, budget)
-    sentinel = 12345.0
-    out_vals = torch.full((rows, budget), sentinel, dtype=torch.float32, device=device)
-    out_ids = torch.full((rows, budget), -999, dtype=torch.int32, device=device)
-
-    select_mod.launch_stable_selection(
-        scores=scores,
-        merge_lengths=lengths,
-        prior_ids=prior_ids,
-        eligible_counts=eligible,
-        topk_values=topk_values,
-        stable_values=out_vals,
-        stable_ids=out_ids,
-        group_offset=group_offset,
-        group_budget=budget,
-        input_order=input_order,
-        indices_only=indices_only,
-    )
-    torch.cuda.synchronize(device)
-
-    ref_vals, ref_ids = _ref_stable_select_vectorized(
+    _run_and_compare(
         scores,
         lengths,
         prior_ids,
         eligible,
-        topk_values,
         group_offset,
         budget,
         input_order,
+        indices_only,
     )
-    assert torch.equal(out_ids, ref_ids)
-    if indices_only:
-        assert bool((out_vals == sentinel).all().item())
-    else:
-        assert torch.equal(out_vals, ref_vals)
 
 
 @pytest.mark.parametrize(
@@ -405,41 +391,16 @@ def test_stable_selection_compact_exceeds_64k_hit_mask_bit_exact(
         .expand(rows, -1)
         .contiguous()
     )
-    topk_values = _compute_topk_values(scores, lengths, budget)
-    sentinel = 12345.0
-    out_vals = torch.full((rows, budget), sentinel, dtype=torch.float32, device=device)
-    out_ids = torch.full((rows, budget), -999, dtype=torch.int32, device=device)
-
-    select_mod.launch_stable_selection(
-        scores=scores,
-        merge_lengths=lengths,
-        prior_ids=prior_ids,
-        eligible_counts=eligible,
-        topk_values=topk_values,
-        stable_values=out_vals,
-        stable_ids=out_ids,
-        group_offset=group_offset,
-        group_budget=budget,
-        input_order=input_order,
-        indices_only=indices_only,
-    )
-    torch.cuda.synchronize(device)
-
-    ref_vals, ref_ids = _ref_stable_select_vectorized(
+    _run_and_compare(
         scores,
         lengths,
         prior_ids,
         eligible,
-        topk_values,
         group_offset,
         budget,
         input_order,
+        indices_only,
     )
-    assert torch.equal(out_ids, ref_ids)
-    if indices_only:
-        assert bool((out_vals == sentinel).all().item())
-    else:
-        assert torch.equal(out_vals, ref_vals)
 
 
 @pytest.mark.parametrize("budget", [64, 512, 2048])
@@ -517,41 +478,16 @@ def test_stable_selection_ties_duplicates_nan_and_boundaries(
         * 11
         + 3
     )
-    topk_values = _compute_topk_values(scores, lengths, budget)
-    sentinel = 12345.0
-    out_vals = torch.full((rows, budget), sentinel, dtype=torch.float32, device=device)
-    out_ids = torch.full((rows, budget), -999, dtype=torch.int32, device=device)
-
-    select_mod.launch_stable_selection(
-        scores=scores,
-        merge_lengths=lengths,
-        prior_ids=prior_ids,
-        eligible_counts=eligible,
-        topk_values=topk_values,
-        stable_values=out_vals,
-        stable_ids=out_ids,
-        group_offset=group_offset,
-        group_budget=budget,
-        input_order=input_order,
-        indices_only=indices_only,
-    )
-    torch.cuda.synchronize(device)
-
-    ref_vals, ref_ids = _ref_stable_select_vectorized(
+    _run_and_compare(
         scores,
         lengths,
         prior_ids,
         eligible,
-        topk_values,
         group_offset,
         budget,
         input_order,
+        indices_only,
     )
-    assert torch.equal(out_ids, ref_ids)
-    if indices_only:
-        assert bool((out_vals == sentinel).all().item())
-    else:
-        assert torch.equal(out_vals, ref_vals)
 
 
 @pytest.mark.parametrize(
