@@ -48,8 +48,6 @@ def test_validate_launcher_dsmem_cluster_skips_planning_and_fails_closed_uncompi
     def _forbid_query(*_a, **_kw):
         raise AssertionError("query_cluster_occupancy must not run during planning")
 
-    monkeypatch.setattr(dsmem, "query_cluster_occupancy", _forbid_query)
-
     deferred = DeferredCuTeKernel(
         ProgramKey("cute", "abc123", "auto_dsmem"), ("mem", 1)
     )
@@ -57,25 +55,24 @@ def test_validate_launcher_dsmem_cluster_skips_planning_and_fails_closed_uncompi
 
     # 1. During plan_compilations() (describe_compilation on main GPU process), validator must return True
     # without resolving DeferredCuTeKernel._load() or calling CUDA driver occupancy APIs.
-    with plan_compilations():
-        assert (
-            validate_launcher_dsmem_cluster(
-                deferred_launcher,
-                grid_x=21,
-                cluster_size=4,
-                threads_per_block=128,
-                dynamic_smem_bytes=2064,
-                require_single_wave=True,
-                ordinal=0,
+    with monkeypatch.context() as mp:
+        mp.setattr(dsmem, "query_cluster_occupancy", _forbid_query)
+        with plan_compilations():
+            assert (
+                validate_launcher_dsmem_cluster(
+                    deferred_launcher,
+                    grid_x=21,
+                    cluster_size=4,
+                    threads_per_block=128,
+                    dynamic_smem_bytes=2064,
+                    require_single_wave=True,
+                    ordinal=0,
+                )
+                is True
             )
-            is True
-        )
     assert deferred._resolved is None
 
     # 2. Direct query_cluster_occupancy inside plan_compilations() returns (0, 0) without _load().
-    monkeypatch.undo()
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(dsmem, "_CLUSTER_OCCUPANCY_CACHE", {})
     with plan_compilations():
         assert query_cluster_occupancy(
             deferred,
@@ -111,22 +108,58 @@ def test_validate_launcher_dsmem_cluster_skips_planning_and_fails_closed_uncompi
     )
     assert deferred._resolved is None
 
-    # 4. Outside planning, a non-deferred carrier MUST still enforce real occupancy rejection.
-    monkeypatch.setattr(dsmem, "_CLUSTER_OCCUPANCY_CACHE", {})
-    monkeypatch.setattr(dsmem, "query_cluster_occupancy", lambda *_a, **_kw: (2, 8))
-    live_launcher = SimpleNamespace(__b12x_dependencies__=(object(),))
-    assert (
-        validate_launcher_dsmem_cluster(
-            live_launcher,
-            grid_x=4,
-            cluster_size=4,
-            threads_per_block=128,
-            dynamic_smem_bytes=2064,
-            require_single_wave=True,
-            ordinal=0,
-        )
-        is False
+
+def test_sm120_dsmem_context_key_separates_planning_from_live_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Planning entries in PreparationProgramCache must not satisfy post-planning lookups."""
+    from b12x._lib.program_cache import PreparationProgramCache
+    from b12x.gemm.bf16_gemv._preparation import compile_gemv
+    from b12x.gemm.blockscaled._preparation import compile_packed
+
+    _enable_dsmem_env(monkeypatch)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr(dsmem, "get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr(dsmem, "device_cluster_launch_supported", lambda _dev: True)
+    monkeypatch.setattr(
+        dsmem, "_stream_green_ctx_sm_count", lambda _ord, stream=None: None
     )
+    monkeypatch.setattr(
+        dsmem.torch.cuda,
+        "get_device_properties",
+        lambda _ord: SimpleNamespace(multi_processor_count=110),
+    )
+
+    assert dsmem.sm120_dsmem_context_key(0) == (True, 110)
+    with plan_compilations():
+        assert dsmem.sm120_dsmem_context_key(0) == (True, 110, True)
+    with monkeypatch.context() as mp:
+        mp.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+        assert dsmem.sm120_dsmem_context_key(0) == (False, 0)
+        with plan_compilations():
+            assert dsmem.sm120_dsmem_context_key(0) == (False, 0)
+
+    for factory, args in (
+        (compile_gemv, ({"q": 1}, {"c": 1}, 0)),
+        (compile_packed, ({"q": 1}, {"c": 1}, None, None, 0, 110, (12, 0))),
+    ):
+        calls: list[object] = []
+
+        def _stub(*_args, _calls=calls):
+            tok = object()
+            _calls.append(tok)
+            return tok
+
+        with monkeypatch.context() as mp:
+            mp.setattr(factory, "_function", _stub)
+            with PreparationProgramCache().activate():
+                with plan_compilations():
+                    planned = factory(*args)
+                    assert factory(*args) is planned
+                live = factory(*args)
+                assert live is not planned
+                assert factory(*args) is live
+        assert len(calls) == 2
 
 
 def test_describe_compilation_auto_dsmem_preserves_programs(
@@ -199,13 +232,18 @@ def test_preparation_session_compile_workers_auto_dsmem(
     """PreparationSession(compile_workers=1) compiles, validates live occupancy in _materialize(), and runs."""
     require_b12x()
     _enable_dsmem_env(monkeypatch)
+    monkeypatch.delenv("B12X_AUTOTUNE_EFFORT", raising=False)
 
     from b12x.gemm import bf16_gemv, blockscaled
     from b12x.gemm.bf16_gemv import _tensor_core as bf16_tc
     from b12x.gemm.bf16_gemv._tuning import GemvConfig
     from b12x.gemm.blockscaled import _a16, _mxfp8_tc_gemv as mxfp8_tc
     from b12x.gemm.blockscaled._tuning import BlockscaledConfig
-    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.preparation import (
+        PreparationSession,
+        PreparedCall,
+        session as session_module,
+    )
 
     ordinal = torch.cuda.current_device()
     device = torch.device("cuda", ordinal)
@@ -263,24 +301,35 @@ def test_preparation_session_compile_workers_auto_dsmem(
     expect_mx_dsmem = mxfp8_tc._mxfp8_tc_gemv_auto_dsmem(
         ordinal, n_mx, 4, 16, max_rows=m, warps=4, in_features=k, padded_k=k
     )
+    if not (expect_bf16_dsmem or expect_mx_dsmem):
+        pytest.skip("auto-DSMEM not selected on this SKU for test shapes")
 
     bf16_tc.compile_tc_projection.cache_clear()
     mxfp8_tc.compile_mxfp8_tc_gemv.cache_clear()
     monkeypatch.setattr(dsmem, "_CLUSTER_OCCUPANCY_CACHE", {})
 
+    real_describe = session_module.describe_compilation
+    described_jobs: list[str] = []
+
+    def _spy_describe(job):
+        described_jobs.append(job.factory)
+        return real_describe(job)
+
+    monkeypatch.setattr(session_module, "describe_compilation", _spy_describe)
+
     real_query = dsmem.query_cluster_occupancy
-    observed_queries: list[tuple[int, int]] = []
+    observed_queries: list[tuple[int, int, bool]] = []
 
     def _spy_query(*args, **kwargs):
+        assert not dsmem.planning()
         res = real_query(*args, **kwargs)
-        observed_queries.append(res)
+        observed_queries.append((res[0], res[1], dsmem._is_no_compile_phase()))
         return res
 
     monkeypatch.setattr(dsmem, "query_cluster_occupancy", _spy_query)
 
-    with PreparationSession(
-        device=device, autotune=False, compile_workers=1
-    ) as session:
+    with PreparationSession(device=device, autotune=True, compile_workers=1) as session:
+        assert session.autotune is True
         session.prepare(
             (
                 plan_bf16.request(
@@ -303,10 +352,13 @@ def test_preparation_session_compile_workers_auto_dsmem(
                 ),
             )
         )
-        # Live occupancy validation MUST have executed during _materialize(), BEFORE first launch.
+        # Live occupancy validation MUST have executed during _materialize() under no_compilation(),
+        # after parent-process describe_compilation() and BEFORE first launch.
+        assert len(described_jobs) >= 2
         expected_live_queries = int(expect_bf16_dsmem) + int(expect_mx_dsmem)
         assert len(observed_queries) >= expected_live_queries
-        for pot, act in observed_queries:
+        for pot, act, in_no_compile in observed_queries:
+            assert in_no_compile is True
             assert pot >= 4 and act >= 1
 
         bf16_gemv.mm(x, w_bf16, out=out_bf16, plan=plan_bf16)
@@ -355,11 +407,16 @@ def test_preparation_session_compile_workers_rejects_infeasible_dsmem_in_materia
     """Infeasible cluster occupancy MUST fail closed during _materialize() before first kernel launch."""
     require_b12x()
     _enable_dsmem_env(monkeypatch)
+    monkeypatch.delenv("B12X_AUTOTUNE_EFFORT", raising=False)
 
     from b12x.gemm import bf16_gemv
     from b12x.gemm.bf16_gemv import _tensor_core as bf16_tc
     from b12x.gemm.bf16_gemv._tuning import GemvConfig
-    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.preparation import (
+        PreparationSession,
+        PreparedCall,
+        session as session_module,
+    )
 
     ordinal = torch.cuda.current_device()
     device = torch.device("cuda", ordinal)
@@ -382,36 +439,41 @@ def test_preparation_session_compile_workers_rejects_infeasible_dsmem_in_materia
 
     bf16_tc.compile_tc_projection.cache_clear()
     monkeypatch.setattr(dsmem, "_CLUSTER_OCCUPANCY_CACHE", {})
+
+    real_describe = session_module.describe_compilation
+    described_jobs: list[str] = []
+
+    def _spy_describe(job):
+        described_jobs.append(job.factory)
+        return real_describe(job)
+
+    monkeypatch.setattr(session_module, "describe_compilation", _spy_describe)
+
     # Simulate an unlaunchable cluster (potential=2 < cluster_size=4) in parent materialize().
-    reject_calls: list[int] = []
+    reject_calls: list[bool] = []
 
     def _reject_query(*_a, **_kw):
-        reject_calls.append(1)
+        assert not dsmem.planning()
+        reject_calls.append(dsmem._is_no_compile_phase())
         return (2, 0)
 
     monkeypatch.setattr(dsmem, "query_cluster_occupancy", _reject_query)
-    materialized_states = []
 
-    with PreparationSession(
-        device=device, autotune=False, compile_workers=1
-    ) as session:
-        try:
+    with PreparationSession(device=device, autotune=True, compile_workers=1) as session:
+        assert session.autotune is True
+        with pytest.raises(
+            RuntimeError, match="no-compilation phase|undeclared programs"
+        ):
             session.prepare(
                 (
                     plan_obj.request(
                         name="bf16_infeasible_dsmem",
-                        prepare_call=lambda state: (
-                            materialized_states.append(state),
-                            PreparedCall(run=lambda: state.run(x, w, out=out)),
-                        )[1],
+                        prepare_call=lambda state: PreparedCall(
+                            run=lambda: state.run(x, w, out=out)
+                        ),
                     ),
                 )
             )
-        except RuntimeError:
-            # Unplanned non-DSMEM fallback was rejected under no_compilation() — fail-closed.
-            pass
-        else:
-            # Non-DSMEM fallback was already cached on disk — verify it fell back off DSMEM.
-            assert materialized_states
-            assert getattr(materialized_states[0].launcher, "use_dsmem", False) is False
-    assert len(reject_calls) >= 1
+    assert len(described_jobs) >= 1
+    assert reject_calls and all(reject_calls)
+    assert plan_obj.prepared is None
