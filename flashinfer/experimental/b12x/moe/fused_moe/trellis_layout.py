@@ -170,15 +170,30 @@ def append_intermediate_signs(
         )
     if allocate is None:
         return torch.cat((values, signs.to(device=values.device)), dim=1).contiguous()
-    out = allocate((values.shape[0], 6 * local), dtype=torch.float16, device=values.device)
+    out = allocate(
+        (values.shape[0], 6 * local), dtype=torch.float16, device=values.device
+    )
     out[:, : 3 * local].copy_(values)
     out[:, 3 * local :].copy_(signs)
     return out
 
 
-_INTERMEDIATE_SIGN_TABLE_CACHE: dict[
-    tuple[str, int | None, int, int, int, int], torch.Tensor
-] = {}
+_INTERMEDIATE_SIGN_TABLE_CONSTANT = "trellis.intermediate_hadamard_sign_table"
+
+
+def _build_intermediate_hadamard_sign_table_cpu(
+    *, global_intermediate_size: int, begin: int, local: int
+) -> torch.Tensor:
+    table_cpu = torch.empty((8, 3 * local), dtype=torch.float16)
+    for pattern in range(8):
+        pre = intermediate_hadamard_signs(
+            2 * global_intermediate_size, sign_pattern=pattern, axis=1
+        )[2 * begin : 2 * (begin + local)]
+        post = intermediate_hadamard_signs(
+            global_intermediate_size, sign_pattern=pattern, axis=2
+        )[begin : begin + local]
+        table_cpu[pattern].copy_(torch.cat((pre, post)).half())
+    return table_cpu
 
 
 def intermediate_hadamard_sign_table(
@@ -188,38 +203,28 @@ def intermediate_hadamard_sign_table(
     allocate=None,
 ) -> torch.Tensor:
     """Return the shared fp16 [8, 3*I_local] table of [pre 2I | post I] signs."""
+    from b12x._lib.device_constants import (
+        copy_to_device_constant,
+        get_device_constant,
+    )
 
-    resolved = torch.device(device)
-    index = resolved.index
-    if resolved.type == "cuda" and index is None:
-        index = torch.cuda.current_device()
     local = extent.intermediate_size
     begin = 32 * extent.first_slot
-    key = (
-        resolved.type,
-        index,
-        extent.global_intermediate_size,
-        begin,
-        local,
-    )
-    if allocate is None:
-        cached = _INTERMEDIATE_SIGN_TABLE_CACHE.get(key)
-        if cached is not None:
-            return cached
-    table_cpu = torch.empty((8, 3 * local), dtype=torch.float16)
-    for pattern in range(8):
-        pre = intermediate_hadamard_signs(
-            2 * extent.global_intermediate_size, sign_pattern=pattern, axis=1
-        )[2 * begin : 2 * (begin + local)]
-        post = intermediate_hadamard_signs(
-            extent.global_intermediate_size, sign_pattern=pattern, axis=2
-        )[begin : begin + local]
-        table_cpu[pattern].copy_(torch.cat((pre, post)).half())
-    if allocate is None:
-        table = table_cpu.to(device=resolved).contiguous()
-        _INTERMEDIATE_SIGN_TABLE_CACHE[key] = table
-    else:
-        table = allocate(table_cpu.shape, dtype=torch.float16, device=resolved).copy_(
-            table_cpu
+    global_inter = extent.global_intermediate_size
+    if allocate is not None:
+        table_cpu = _build_intermediate_hadamard_sign_table_cpu(
+            global_intermediate_size=global_inter, begin=begin, local=local
         )
-    return table
+        return copy_to_device_constant(table_cpu, device, allocate=allocate)
+    return get_device_constant(
+        _INTERMEDIATE_SIGN_TABLE_CONSTANT,
+        device,
+        lambda dev, alloc: copy_to_device_constant(
+            _build_intermediate_hadamard_sign_table_cpu(
+                global_intermediate_size=global_inter, begin=begin, local=local
+            ),
+            dev,
+            allocate=alloc,
+        ),
+        key=(global_inter, begin, local),
+    )

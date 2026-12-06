@@ -52,43 +52,32 @@ def lut_fp16_segment_table_cpu() -> torch.Tensor:
     return torch.frombuffer(bytearray(raw), dtype=torch.uint8).clone().contiguous()
 
 
-_LUT_FP16_SEGMENT_TABLE_DEVICE: dict[tuple[str, int | None], torch.Tensor] = {}
-
-
-def _lut_fp16_segment_table_device(
-    device_type: str,
-    device_index: int | None,
-) -> torch.Tensor:
-    key = (device_type, device_index)
-    cached = _LUT_FP16_SEGMENT_TABLE_DEVICE.get(key)
-    if cached is None:
-        cached = (
-            lut_fp16_segment_table_cpu()
-            .to(device=torch.device(device_type, device_index))
-            .contiguous()
-        )
-        _LUT_FP16_SEGMENT_TABLE_DEVICE[key] = cached
-    return cached
+_LUT_FP16_SEGMENT_TABLE_CONSTANT = "quant.lut_fp16_segment_table"
 
 
 def lut_fp16_segment_table(device: torch.device | str) -> torch.Tensor:
     """Return the process-lifetime segment table for ``device``."""
-    resolved = torch.device(device)
-    index = resolved.index
-    if resolved.type == "cuda" and index is None:
-        index = torch.cuda.current_device()
-    return _lut_fp16_segment_table_device(resolved.type, index)
+    from b12x._lib.device_constants import (
+        copy_to_device_constant,
+        get_device_constant,
+    )
+
+    return get_device_constant(
+        _LUT_FP16_SEGMENT_TABLE_CONSTANT,
+        device,
+        lambda dev, alloc: copy_to_device_constant(
+            lut_fp16_segment_table_cpu(), dev, allocate=alloc
+        ),
+    )
 
 
 def lut_fp16_segment_table_resident(
     device: torch.device | str,
 ) -> torch.Tensor | None:
     """Return the resident device segment table without allocating it."""
-    resolved = torch.device(device)
-    index = resolved.index
-    if resolved.type == "cuda" and index is None:
-        index = torch.cuda.current_device()
-    return _LUT_FP16_SEGMENT_TABLE_DEVICE.get((resolved.type, index))
+    from b12x._lib.device_constants import lookup_device_constant
+
+    return lookup_device_constant(_LUT_FP16_SEGMENT_TABLE_CONSTANT, device)
 
 
 def lut_fp16_permutation(codewords: torch.Tensor, bits: int) -> torch.Tensor:

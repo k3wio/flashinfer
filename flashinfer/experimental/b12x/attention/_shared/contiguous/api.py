@@ -186,17 +186,26 @@ def _cuda_device_index(device: torch.device) -> int:
     return torch.cuda.current_device() if device.index is None else int(device.index)
 
 
-_ATTENTION_SINK_PLACEHOLDERS: dict[int, torch.Tensor] = {}
+_ATTENTION_SINK_PLACEHOLDER_NAME = "contiguous_attention.sink_placeholder"
 
 
 def _attention_sink_placeholder(device_index: int) -> torch.Tensor:
-    placeholder = _ATTENTION_SINK_PLACEHOLDERS.get(device_index)
-    if placeholder is None:
-        placeholder = torch.empty(
-            (1,), dtype=torch.float32, device=torch.device("cuda", device_index)
-        )
-        _ATTENTION_SINK_PLACEHOLDERS[device_index] = placeholder
-    return placeholder
+    from b12x._lib.device_constants import get_device_constant
+
+    return get_device_constant(
+        _ATTENTION_SINK_PLACEHOLDER_NAME,
+        torch.device("cuda", device_index),
+        lambda dev, alloc: alloc((1,), dtype=torch.float32, device=dev).zero_(),
+    )
+
+
+def _attention_sink_placeholder_resident(device_index: int) -> torch.Tensor | None:
+    from b12x._lib.device_constants import lookup_device_constant
+
+    return lookup_device_constant(
+        _ATTENTION_SINK_PLACEHOLDER_NAME,
+        torch.device("cuda", device_index),
+    )
 
 
 def _validate_input_layout(tensor: torch.Tensor, *, allow_row_padding: bool) -> None:

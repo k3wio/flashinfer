@@ -337,6 +337,8 @@ class Nvfp4DecodeRouteGroupAndZero:
         u_wt: cute.Pointer,
         u_num: cute.Pointer,
         out_u32: cute.Pointer,
+        runtime_m: Int32,
+        runtime_routed_rows: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -352,6 +354,8 @@ class Nvfp4DecodeRouteGroupAndZero:
             u_wt,
             u_num,
             out_u32,
+            runtime_m,
+            runtime_routed_rows,
         ).launch(
             grid=(1 + self.zero_ctas, 1, 1),
             block=(256, 1, 1),
@@ -374,6 +378,8 @@ class Nvfp4DecodeRouteGroupAndZero:
         u_wt: cute.Pointer,
         u_num: cute.Pointer,
         out_u32: cute.Pointer,
+        runtime_m: Int32,
+        runtime_routed_rows: Int32,
     ):
         cta_x, _, _ = cute.arch.block_idx()
         tid_x, _, _ = cute.arch.thread_idx()
@@ -381,7 +387,7 @@ class Nvfp4DecodeRouteGroupAndZero:
         tid = Int32(tid_x)
         if cta > Int32(0):
             idx = (cta - Int32(1)) * Int32(256) + tid
-            if idx < Int32(self.m * self.k // 2):
+            if idx < runtime_m * Int32(self.k // 2):
                 _flat(out_u32)[Int64(idx)] = Uint32(0)
         else:
             ids_t = _flat(topk_ids)
@@ -403,7 +409,7 @@ class Nvfp4DecodeRouteGroupAndZero:
             )
 
             if cutlass.const_expr(self.m == 1):
-                if tid < Int32(self.top_k):
+                if tid < runtime_routed_rows:
                     loc_or_eid = Int32(ids_t[Int64(tid)])
                     wt = Float32(wts_t[Int64(tid)])
                     valid = (
@@ -428,7 +434,7 @@ class Nvfp4DecodeRouteGroupAndZero:
                         ut_t[Int64(tid * Int32(8))] = Int32(0)
                         uw_t[Int64(tid * Int32(8))] = Float32(0.0)
                 if tid == Int32(0):
-                    un_t[Int64(0)] = Int32(self.top_k)
+                    un_t[Int64(0)] = runtime_routed_rows
             else:
                 storage = cutlass.memory.SmemAllocator().allocate(self._smem_cls())
                 s_eids = storage.eids.get_tensor(cute.make_layout((256,)))
@@ -437,7 +443,7 @@ class Nvfp4DecodeRouteGroupAndZero:
                 s_u = storage.u_of_r.get_tensor(cute.make_layout((256,)))
                 s_cnt = storage.cnt_of_r.get_tensor(cute.make_layout((256,)))
 
-                if tid < Int32(self.r_max):
+                if tid < runtime_routed_rows:
                     eid = Int32(ids_t[Int64(tid)])
                     wt = Float32(wts_t[Int64(tid)])
                     valid = eid >= Int32(0) and eid < id_limit and wt != Float32(0.0)
@@ -448,13 +454,13 @@ class Nvfp4DecodeRouteGroupAndZero:
                 my_leader = Int32(-1)
                 my_pos_in_chunk = Int32(0)
                 my_chunk_cnt = Int32(0)
-                if tid < Int32(self.r_max):
+                if tid < runtime_routed_rows:
                     my_e = s_eids[tid]
                     if my_e >= Int32(0):
                         seen_before = Int32(0)
                         my_tot = Int32(0)
                         j = Int32(0)
-                        while j < Int32(self.r_max):
+                        while j < runtime_routed_rows:
                             if s_eids[j] == my_e:
                                 if j < tid:
                                     if (seen_before & Int32(7)) == Int32(0):
@@ -474,7 +480,7 @@ class Nvfp4DecodeRouteGroupAndZero:
                 if tid == Int32(0):
                     num_u = Int32(0)
                     r = Int32(0)
-                    while r < Int32(self.r_max):
+                    while r < runtime_routed_rows:
                         if s_leader[r] == r:
                             s_u[r] = num_u
                             num_u += Int32(1)
@@ -484,7 +490,7 @@ class Nvfp4DecodeRouteGroupAndZero:
                     un_t[Int64(0)] = num_u
                 cute.arch.sync_threads()
 
-                if tid < Int32(self.r_max):
+                if tid < runtime_routed_rows:
                     if my_leader >= Int32(0):
                         u = s_u[my_leader]
                         if my_leader == tid:
@@ -1224,7 +1230,19 @@ class Nvfp4DecodeTcFc2:
                         )
 
 
-_COMPILED_CACHE: dict[tuple[object, ...], tuple[object, object, object, object]] = {}
+class _Nvfp4DecodeTcBundle(tuple):
+    """Compiled 4-kernel NVFP4 decode TC bundle carrying compiled capacity metadata."""
+
+    def __new__(cls, kernels, *, max_m: int, top_k: int, k: int, inter: int):
+        obj = super().__new__(cls, kernels)
+        obj.max_m = int(max_m)
+        obj.top_k = int(top_k)
+        obj.k = int(k)
+        obj.inter = int(inter)
+        return obj
+
+
+_COMPILED_CACHE: dict[tuple[object, ...], _Nvfp4DecodeTcBundle] = {}
 register_program_cache(_COMPILED_CACHE)
 
 
@@ -1257,7 +1275,7 @@ def compile_nvfp4_decode_tc(
     fast_math: bool = False,
     use_slot_map: bool = False,
     device_ordinal: int | None = None,
-) -> tuple[object, object, object, object]:
+) -> _Nvfp4DecodeTcBundle:
     dev_idx = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
@@ -1319,9 +1337,11 @@ def compile_nvfp4_decode_tc(
             p_f32,
             p_i32,
             p_u32,
+            Int32(m),
+            Int32(r_max),
             st,
             compile_spec=KernelCompileSpec.from_key(
-                "moe.nvfp4_decode_tc.group", 1, key
+                "moe.nvfp4_decode_tc.group", 2, key
             ),
         )
         k_qa = b12x_compile(
@@ -1425,7 +1445,13 @@ def compile_nvfp4_decode_tc(
                 (dev_idx, int(k), int(inter), r_max, bool(use_pdl)),
             ),
         )
-    bundle = (k_grp, k_qa, k_fc1, k_fc2)
+    bundle = _Nvfp4DecodeTcBundle(
+        (k_grp, k_qa, k_fc1, k_fc2),
+        max_m=int(m),
+        top_k=int(top_k),
+        k=int(k),
+        inter=int(inter),
+    )
     _COMPILED_CACHE[key] = bundle
     return bundle
 
@@ -1463,15 +1489,82 @@ def launch_nvfp4_decode_tc(
     active_expert_ids: torch.Tensor | None = None,
     gather_src_slots: torch.Tensor | None = None,
     compiled: tuple[object, object, object, object] | None = None,
+    max_tokens: int | None = None,
 ) -> torch.Tensor:
+    if a.ndim != 2 or topk_ids.ndim != 2 or topk_weights.ndim != 2 or output.ndim != 2:
+        raise ValueError(
+            "NVFP4 decode TC requires 2D tensors for a, topk_ids, topk_weights, and output"
+        )
+    if a.dtype != torch.bfloat16 or output.dtype != torch.bfloat16:
+        raise TypeError(
+            f"NVFP4 decode TC requires bfloat16 a and output, "
+            f"got a={a.dtype}, output={output.dtype}"
+        )
+    if (
+        not a.is_contiguous()
+        or not topk_ids.is_contiguous()
+        or not topk_weights.is_contiguous()
+        or not output.is_contiguous()
+    ):
+        raise ValueError(
+            "NVFP4 decode TC requires contiguous a, topk_ids, topk_weights, and output"
+        )
     m, k = int(a.shape[0]), int(a.shape[1])
     top_k = int(topk_ids.shape[1])
+    if (
+        int(topk_ids.shape[0]) != m
+        or tuple(topk_weights.shape) != (m, top_k)
+        or tuple(output.shape) != (m, k)
+    ):
+        raise ValueError(
+            f"NVFP4 decode TC shape mismatch: a={tuple(a.shape)}, "
+            f"topk_ids={tuple(topk_ids.shape)}, topk_weights={tuple(topk_weights.shape)}, "
+            f"output={tuple(output.shape)}"
+        )
+    compiled_max_m = getattr(compiled, "max_m", None)
+    if compiled_max_m is not None:
+        if (
+            int(compiled.k) != k
+            or int(compiled.inter) != int(inter)
+            or int(compiled.top_k) != top_k
+        ):
+            raise ValueError(
+                "NVFP4 decode TC compiled bundle geometry "
+                f"(k={compiled.k}, inter={compiled.inter}, top_k={compiled.top_k}) "
+                f"does not match invocation (k={k}, inter={inter}, top_k={top_k})"
+            )
+        if max_tokens is not None and int(max_tokens) != int(compiled_max_m):
+            raise ValueError(
+                f"NVFP4 decode TC max_tokens={int(max_tokens)} does not match "
+                f"compiled capacity {int(compiled_max_m)}"
+            )
+        plan_m = int(compiled_max_m)
+    elif max_tokens is not None:
+        plan_m = int(max_tokens)
+    else:
+        plan_m = m
+    if m == 0:
+        if plan_m > 0:
+            _, req_bytes = nvfp4_decode_tc_scratch_layout(plan_m, k, inter, top_k)
+            if scratch.nbytes < req_bytes:
+                raise ValueError(
+                    f"NVFP4 decode TC scratch requires {req_bytes} bytes, got {scratch.nbytes}"
+                )
+        return output
+    if plan_m < 1 or m > plan_m:
+        raise ValueError(
+            f"NVFP4 decode TC runtime tokens {m} exceeds planned capacity {plan_m}"
+        )
+    if int(a.data_ptr()) % 16 != 0:
+        raise ValueError("NVFP4 decode TC requires 16-byte aligned a")
+    if int(output.data_ptr()) % 4 != 0:
+        raise ValueError("NVFP4 decode TC requires 4-byte aligned output")
     use_slot_map = gather_src_slots is not None
     per_expert_a1 = int(a1_gscale.numel()) > 1
     per_expert_a2 = int(a2_gscale.numel()) > 1
     if compiled is None:
         compiled = compile_nvfp4_decode_tc(
-            m=m,
+            m=plan_m,
             k=k,
             inter=inter,
             top_k=top_k,
@@ -1488,7 +1581,7 @@ def launch_nvfp4_decode_tc(
             device_ordinal=a.device.index,
         )
     k_grp, k_qa, k_fc1, k_fc2 = compiled
-    layout, req_bytes = nvfp4_decode_tc_scratch_layout(m, k, inter, top_k)
+    layout, req_bytes = nvfp4_decode_tc_scratch_layout(plan_m, k, inter, top_k)
     if scratch.nbytes < req_bytes:
         raise ValueError(
             f"NVFP4 decode TC scratch requires {req_bytes} bytes, got {scratch.nbytes}"
@@ -1559,6 +1652,8 @@ def launch_nvfp4_decode_tc(
             u_wt_p,
             u_num_p,
             make_ptr(Uint32, output.data_ptr(), gmem, assumed_align=4),
+            Int32(m),
+            Int32(m * top_k),
             st,
         ),
     )
@@ -1653,7 +1748,12 @@ def nvfp4_decode_tc_direct_pool(
     swiglu_clamp_after_silu: bool,
     fast_math: bool = True,
 ) -> None:
-    """Execute NVFP4 Tensor-Core decode MoE directly over a slab device pool."""
+    """Legacy un-planned direct-pool custom op (deprecated).
+
+    Prefer ``b12x.moe.fused_moe.plan_nvfp4_decode_tc_direct_pool`` with
+    ``b12x::prepared_nvfp4_decode_tc_direct_pool`` so kernel compilation stays
+    inside ``PreparationSession`` instead of lazily compiling on invocation.
+    """
     lim = None if swiglu_limit >= 1.0e30 else float(swiglu_limit)
     launch_nvfp4_decode_tc(
         a=a,

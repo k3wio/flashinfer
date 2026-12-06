@@ -866,3 +866,81 @@ def _fake_mxfp8(
     a4_prefill,
 ) -> None:
     pass
+
+
+@torch.library.custom_op(
+    "b12x::prepared_nvfp4_decode_tc_direct_pool",
+    mutates_args=("scratch", "output"),
+)
+def prepared_nvfp4_decode_tc_direct_pool(
+    a: torch.Tensor,
+    local_ids: torch.Tensor,
+    local_weights: torch.Tensor,
+    device_pool: torch.Tensor,
+    active_count: torch.Tensor,
+    active_expert_ids: torch.Tensor,
+    gather_src_slots: torch.Tensor,
+    a1_gscale: torch.Tensor,
+    w1_alphas: torch.Tensor,
+    a2_gscale: torch.Tensor,
+    w2_alphas: torch.Tensor,
+    scratch: torch.Tensor,
+    output: torch.Tensor,
+    slab_bytes: int,
+    off_w1: int,
+    off_w2: int,
+    off_w1s: int,
+    off_w2s: int,
+    plan_handle: int,
+) -> None:
+    """Execute prepared NVFP4 decode TC direct-pool MoE over caller-owned slab storage."""
+    state = require_prepared(
+        plan_from_handle(plan_handle),
+        "moe.nvfp4_decode_tc_direct_pool",
+        a.device,
+    )
+    state.run(
+        a=a,
+        local_ids=local_ids,
+        local_weights=local_weights,
+        device_pool=device_pool,
+        active_count=active_count,
+        active_expert_ids=active_expert_ids,
+        gather_src_slots=gather_src_slots,
+        a1_gscale=a1_gscale,
+        w1_alphas=w1_alphas,
+        a2_gscale=a2_gscale,
+        w2_alphas=w2_alphas,
+        scratch=scratch,
+        output=output,
+        slab_bytes=int(slab_bytes),
+        off_w1=int(off_w1),
+        off_w2=int(off_w2),
+        off_w1s=int(off_w1s),
+        off_w2s=int(off_w2s),
+    )
+
+
+@prepared_nvfp4_decode_tc_direct_pool.register_fake
+def _fake_prepared_nvfp4_decode_tc_direct_pool(
+    a,
+    local_ids,
+    local_weights,
+    device_pool,
+    active_count,
+    active_expert_ids,
+    gather_src_slots,
+    a1_gscale,
+    w1_alphas,
+    a2_gscale,
+    w2_alphas,
+    scratch,
+    output,
+    slab_bytes,
+    off_w1,
+    off_w2,
+    off_w1s,
+    off_w2s,
+    plan_handle,
+) -> None:
+    pass

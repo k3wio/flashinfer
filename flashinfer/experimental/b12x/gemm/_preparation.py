@@ -199,8 +199,8 @@ def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
                 )
             )
         if p.alpha_is_one:
-            resident = _module__lib_dense_gemm_buffers._ALPHA_ONE_CACHE.get(
-                ("cuda", device.ordinal)
+            resident = _module__lib_dense_gemm_buffers.alpha_one_resident(
+                torch.device("cuda", device.ordinal)
             )
             persistent.append(
                 PersistentMemory(

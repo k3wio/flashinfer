@@ -267,6 +267,11 @@ TUNING_COMPONENTS = (
         contract_ref="b12x.moe.fused_moe._tuning:FC2_TUNING",
         variant="fc2",
     ),
+    KernelTuningRegistration(
+        op_qualname="moe.fused_moe",
+        contract_ref="b12x.moe.fused_moe._tuning:NVFP4_DECODE_TC_DIRECT_POOL_TUNING",
+        variant="nvfp4_decode_tc_direct_pool",
+    ),
 )
 _TUNING_INDEX = {(item.op_qualname, item.variant): item for item in TUNING_COMPONENTS}
 if len(_TUNING_INDEX) != len(TUNING_COMPONENTS):

@@ -18,6 +18,7 @@ from ._binding_ops import (
     prepared_moe_mxfp8_out,
     prepared_moe_out,
     prepared_moe_prequant_out,
+    prepared_nvfp4_decode_tc_direct_pool,
     prepared_routed_moe_out,
     release_scale_templates,
     release_weight_views,
@@ -48,11 +49,17 @@ from ._token_outer import (
 )
 from .config import TrellisConfig
 from ._routing_ops import route_topk_out
-from ._tuning import MoeDecodeConfig, MoeDecodeQuery
+from ._tuning import (
+    MoeDecodeConfig,
+    MoeDecodeQuery,
+    MoeNvfp4DecodeTcDirectPoolQuery,
+)
 from ._preparation import (
     FC2Invocation,
+    Nvfp4DecodeTcDirectPoolInvocation,
     RouteTopKInvocation,
     plan_fc2 as _plan_fc2,
+    plan_nvfp4_decode_tc_direct_pool,
     plan_route_topk as _plan_route_topk,
     variant_for,
 )
@@ -476,6 +483,52 @@ def run_sparse(plan: Plan, *, binding: SparseBinding):
     return _state_for(plan, binding.hidden_states).run_sparse(binding)
 
 
+def run_nvfp4_decode_tc_direct_pool(
+    plan: Plan,
+    *,
+    a: torch.Tensor,
+    local_ids: torch.Tensor,
+    local_weights: torch.Tensor,
+    device_pool: torch.Tensor,
+    active_count: torch.Tensor,
+    active_expert_ids: torch.Tensor,
+    gather_src_slots: torch.Tensor,
+    a1_gscale: torch.Tensor,
+    w1_alphas: torch.Tensor,
+    a2_gscale: torch.Tensor,
+    w2_alphas: torch.Tensor,
+    scratch: torch.Tensor,
+    output: torch.Tensor,
+    slab_bytes: int,
+    off_w1: int,
+    off_w2: int,
+    off_w1s: int,
+    off_w2s: int,
+) -> torch.Tensor:
+    """Run NVFP4 decode TC direct-pool MoE through its prepared Plan without lazy compilation."""
+    state = require_prepared(plan, "moe.nvfp4_decode_tc_direct_pool", a.device)
+    return state.run(
+        a=a,
+        local_ids=local_ids,
+        local_weights=local_weights,
+        device_pool=device_pool,
+        active_count=active_count,
+        active_expert_ids=active_expert_ids,
+        gather_src_slots=gather_src_slots,
+        a1_gscale=a1_gscale,
+        w1_alphas=w1_alphas,
+        a2_gscale=a2_gscale,
+        w2_alphas=w2_alphas,
+        scratch=scratch,
+        output=output,
+        slab_bytes=slab_bytes,
+        off_w1=off_w1,
+        off_w2=off_w2,
+        off_w1s=off_w1s,
+        off_w2s=off_w2s,
+    )
+
+
 def run_fc2(
     plan: Plan,
     intermediate: torch.Tensor,
@@ -507,10 +560,12 @@ __all__ = [
     "RouteBinding",
     "RouteTopKInvocation",
     "FC2Invocation",
+    "Nvfp4DecodeTcDirectPoolInvocation",
     "SparseBinding",
     "MoEGeometry",
     "MoeDecodeConfig",
     "MoeDecodeQuery",
+    "MoeNvfp4DecodeTcDirectPoolQuery",
     "PackedSource",
     "PackedSourceFormat",
     "PackedWeights",
@@ -542,11 +597,13 @@ __all__ = [
     "plan_scale_expansion",
     "plan_route_topk",
     "plan_fc2",
+    "plan_nvfp4_decode_tc_direct_pool",
     "plan_weights",
     "prepare_weights",
     "route_topk",
     "route",
     "run_fc2",
+    "run_nvfp4_decode_tc_direct_pool",
     "run_sparse",
     "run",
     "B12XFP4ExpertWeights",
@@ -557,6 +614,7 @@ __all__ = [
     "prepared_moe_mxfp8_out",
     "prepared_moe_out",
     "prepared_moe_prequant_out",
+    "prepared_nvfp4_decode_tc_direct_pool",
     "prepared_routed_moe_out",
     "release_scale_templates",
     "release_weight_views",

@@ -133,18 +133,24 @@ def iq2_xs_pair_selectors_cpu(codec: str = "iq2_xs") -> torch.Tensor:
     )
 
 
-_DEVICE_TABLES: dict[tuple[str, int | None, bool, str], torch.Tensor] = {}
+_IQ2_XS_EXECUTION_LUT_CONSTANT = "quant.iq2_xs_execution_lut"
 
 
-def _iq2_xs_execution_lut_device(
-    device_type: str, device_index: int | None, selectors: bool, codec: str
-) -> torch.Tensor:
-    table = (
-        iq2_xs_pair_selectors_cpu(codec)
-        if selectors
-        else iq2_xs_grid_cpu(codec).to(dtype=torch.bfloat16)
+def iq2_xs_execution_lut_resident(
+    device: torch.device | str,
+    *,
+    selectors: bool = False,
+    codec: str = "iq2_xs",
+) -> torch.Tensor | None:
+    """Return the resident codec-specific table without allocating a missing entry."""
+    from b12x._lib.device_constants import lookup_device_constant
+
+    block_codec(codec)
+    return lookup_device_constant(
+        _IQ2_XS_EXECUTION_LUT_CONSTANT,
+        device,
+        key=(bool(selectors), codec),
     )
-    return table.to(device=torch.device(device_type, device_index)).contiguous()
 
 
 def iq2_xs_execution_lut(
@@ -155,20 +161,34 @@ def iq2_xs_execution_lut(
     codec: str = "iq2_xs",
 ) -> torch.Tensor:
     """Return the codec-specific magnitude or byte-selector table."""
+    from b12x._lib.device_constants import (
+        copy_to_device_constant,
+        get_device_constant,
+    )
 
-    resolved = torch.device(device)
-    index = resolved.index
-    if resolved.type == "cuda" and index is None:
-        index = torch.cuda.current_device()
     block_codec(codec)
-    key = (resolved.type, index, bool(selectors), codec)
-    if key not in _DEVICE_TABLES:
-        if not prepare:
-            raise RuntimeError(
-                "IQ2_XS execution table must be prepared before binding or replay"
-            )
-        _DEVICE_TABLES[key] = _iq2_xs_execution_lut_device(*key)
-    return _DEVICE_TABLES[key]
+    cached = iq2_xs_execution_lut_resident(device, selectors=selectors, codec=codec)
+    if cached is not None:
+        return cached
+    if not prepare:
+        raise RuntimeError(
+            "IQ2_XS execution table must be prepared before binding or replay"
+        )
+
+    def _build(dev: torch.device, alloc) -> torch.Tensor:
+        table = (
+            iq2_xs_pair_selectors_cpu(codec)
+            if selectors
+            else iq2_xs_grid_cpu(codec).to(dtype=torch.bfloat16)
+        )
+        return copy_to_device_constant(table, dev, allocate=alloc)
+
+    return get_device_constant(
+        _IQ2_XS_EXECUTION_LUT_CONSTANT,
+        device,
+        _build,
+        key=(bool(selectors), codec),
+    )
 
 
 __all__ = [
@@ -178,5 +198,6 @@ __all__ = [
     "IQ2_XS_NATIVE_TILE",
     "iq2_xs_execution_lut",
     "iq2_xs_execution_lut_cpu",
+    "iq2_xs_execution_lut_resident",
     "iq2_xs_grid_cpu",
 ]

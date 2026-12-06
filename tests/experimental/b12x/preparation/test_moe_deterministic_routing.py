@@ -85,7 +85,7 @@ def test_qwen_candidates_lower_through_native_route_compiler(
     direct = [config for config in dynamic if config.dynamic_route_mode == "direct"]
     external = [config for config in dynamic if config.route_planner == "triton"]
     assert bool(direct) == (not deterministic and tokens <= 2)
-    assert bool(external) == (not deterministic and tokens <= 16)
+    assert bool(external) == (not deterministic and tokens <= 256)
     for config in dynamic:
         caps = _preparation._lower_caps(query, config, weights, torch.device("cpu"))
         scratch = _impl.plan_tp_moe_scratch(caps, prewarm_launches=False)

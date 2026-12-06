@@ -262,8 +262,8 @@ def plan(
         )
 
     def memory(config, device):
-        alpha = _module__lib_dense_gemm_buffers._ALPHA_ONE_CACHE.get(
-            ("cuda", device.ordinal)
+        alpha = _module__lib_dense_gemm_buffers.alpha_one_resident(
+            torch.device("cuda", device.ordinal)
         )
         resident = 0 if alpha is None else alpha.numel() * alpha.element_size()
         workspace_nbytes = _workspace_nbytes(

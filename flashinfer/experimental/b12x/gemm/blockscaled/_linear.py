@@ -212,8 +212,8 @@ def _unit_block_scale(
     return allocate(shape, dtype=torch.float32, device=device).fill_(1)
 
 
-_UNIT_SCALE_MMA_CACHE: dict[tuple, torch.Tensor] = {}
-_UNIT_BLOCK_SCALE_CACHE: dict[tuple, torch.Tensor] = {}
+_UNIT_SCALE_MMA_CONSTANT = "blockscaled.unit_scale_mma"
+_UNIT_BLOCK_SCALE_CONSTANT = "blockscaled.unit_block_scale"
 
 
 def _cached_unit_scale_mma(
@@ -222,12 +222,29 @@ def _cached_unit_scale_mma(
     rows: int,
     width: int,
 ) -> torch.Tensor:
-    key = (device_type, device_index, rows, width)
-    value = _UNIT_SCALE_MMA_CACHE.get(key)
-    if value is None:
-        value = _unit_scale_mma(rows, width, torch.device(device_type, device_index))
-        _UNIT_SCALE_MMA_CACHE[key] = value
-    return value
+    from b12x._lib.device_constants import get_device_constant
+
+    return get_device_constant(
+        _UNIT_SCALE_MMA_CONSTANT,
+        torch.device(device_type, device_index),
+        lambda dev, alloc: _unit_scale_mma(int(rows), int(width), dev, allocate=alloc),
+        key=(int(rows), int(width)),
+    )
+
+
+def _unit_scale_mma_resident(
+    device_type: str,
+    device_index: int | None,
+    rows: int,
+    width: int,
+) -> torch.Tensor | None:
+    from b12x._lib.device_constants import lookup_device_constant
+
+    return lookup_device_constant(
+        _UNIT_SCALE_MMA_CONSTANT,
+        torch.device(device_type, device_index),
+        key=(int(rows), int(width)),
+    )
 
 
 def _activation_scale_mma(
@@ -252,16 +269,31 @@ def _cached_unit_activation_block_scale(
     rows: int,
     width: int,
 ) -> torch.Tensor:
-    key = (device_type, device_index, rows, width)
-    value = _UNIT_BLOCK_SCALE_CACHE.get(key)
-    if value is None:
-        value = torch.ones(
-            (rows, width // 128),
-            dtype=torch.float32,
-            device=torch.device(device_type, device_index),
-        )
-        _UNIT_BLOCK_SCALE_CACHE[key] = value
-    return value
+    from b12x._lib.device_constants import get_device_constant
+
+    return get_device_constant(
+        _UNIT_BLOCK_SCALE_CONSTANT,
+        torch.device(device_type, device_index),
+        lambda dev, alloc: alloc(
+            (int(rows), int(width) // 128), dtype=torch.float32, device=dev
+        ).fill_(1.0),
+        key=(int(rows), int(width)),
+    )
+
+
+def _unit_activation_block_scale_resident(
+    device_type: str,
+    device_index: int | None,
+    rows: int,
+    width: int,
+) -> torch.Tensor | None:
+    from b12x._lib.device_constants import lookup_device_constant
+
+    return lookup_device_constant(
+        _UNIT_BLOCK_SCALE_CONSTANT,
+        torch.device(device_type, device_index),
+        key=(int(rows), int(width)),
+    )
 
 
 def _activation_block_scale(

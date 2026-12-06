@@ -507,10 +507,12 @@ def _sink_memory(invocation, device):
     from b12x.preparation.types import _owned_tensor_nbytes
 
     if not values["has_attention_sink_bias"]:
-        from b12x.attention._shared.contiguous.api import _ATTENTION_SINK_PLACEHOLDERS
+        from b12x.attention._shared.contiguous.api import (
+            _attention_sink_placeholder_resident,
+        )
 
         resident = _owned_tensor_nbytes(
-            (_ATTENTION_SINK_PLACEHOLDERS.get(device.ordinal),)
+            (_attention_sink_placeholder_resident(device.ordinal),)
         )
         return (
             PersistentMemory(

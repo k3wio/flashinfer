@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import math
+
 from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
-from b12x.moe._shared.kernels.activations import is_gated_moe_activation, moe_activation_w1_rows
+from b12x.moe._shared.kernels.activations import (
+    is_gated_moe_activation,
+    moe_activation_w1_rows,
+)
 
 from dataclasses import dataclass, replace
 
@@ -535,7 +540,8 @@ def _nvfp4_materialization_eligible(query, config):
 
 
 def _nvfp4_decode_tc_query_supported(
-    query: MoeDecodeQuery, device: DeviceIdentity | None
+    query: MoeDecodeQuery,
+    device: DeviceIdentity | None,
 ) -> bool:
     if device is not None and device.compute_capability[0] < 12:
         return False
@@ -543,6 +549,9 @@ def _nvfp4_decode_tc_query_supported(
         return False
     from b12x.moe._shared.kernels.nvfp4_decode_tc import nvfp4_decode_tc_supported
 
+    # query.csf_inline_scales indicates compressed CSF scale planes are available
+    # to race both expanded (config.csf_inline_scales=False) and inline candidates;
+    # nvfp4_decode_tc runs on expanded native F8_128x4 scales only.
     return nvfp4_decode_tc_supported(
         k=query.hidden_size,
         inter=query.intermediate_size,
@@ -802,14 +811,26 @@ def validate_moe_decode_config(
             in {"materialized_queue", "persistent_grid"}
         )
         if not prequant_triton_ok:
+            from ._impl import (
+                _DYNAMIC_COMPACT_W4A8_EXTERNAL_ROUTE_PLAN_MAX_ROWS,
+                _DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS,
+            )
+
             if config.dynamic_tile_m != 16:
                 raise ValueError("the Triton route planner requires dynamic_tile_m=16")
             if not (
                 (
-                    query.quant_mode == "nvfp4"
+                    (
+                        query.quant_mode == "nvfp4"
+                        and 0
+                        < query.routed_rows
+                        <= _DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS
+                    )
                     or (
                         _compact_w4a8_query(query)
-                        and not query.deterministic_output
+                        and 0
+                        < query.routed_rows
+                        <= _DYNAMIC_COMPACT_W4A8_EXTERNAL_ROUTE_PLAN_MAX_ROWS
                         and query.controls.get(
                             "dynamic_work_source", "materialized_queue"
                         )
@@ -818,7 +839,6 @@ def validate_moe_decode_config(
                 )
                 and not query.deterministic_output
                 and query.activation == "silu"
-                and 0 < query.routed_rows <= 256
             ):
                 raise ValueError(
                     "the Triton route planner requires small nondeterministic NVFP4 or compact W4A8 SiLU workloads"
@@ -1354,6 +1374,25 @@ class MoeFC2Query:
     route_ids_dtype: str
 
 
+@dataclass(frozen=True, kw_only=True)
+class MoeNvfp4DecodeTcDirectPoolQuery:
+    """Immutable ABI for the prepared NVFP4 decode TC direct-pool launch."""
+
+    max_tokens: int
+    hidden_size: int
+    intermediate_size: int
+    top_k: int
+    num_experts: int
+    ids_dtype: str = "int32"
+    weights_dtype: str = "float32"
+    w13_layout: str = "w13"
+    per_expert_a1: bool = True
+    per_expert_a2: bool = True
+    swiglu_limit: float | None = None
+    swiglu_clamp_after_silu: bool = False
+    fast_math: bool = True
+
+
 def _validate_route_query(query: MoeRouteQuery, _device) -> None:
     if min(query.num_tokens, query.num_experts, query.top_k) <= 0:
         raise ValueError("native route preparation requires positive geometry")
@@ -1394,6 +1433,47 @@ def _validate_fc2_query(query: MoeFC2Query, _device) -> None:
         raise TypeError("FC2 route IDs must be int32 or int64")
 
 
+def _validate_nvfp4_decode_tc_direct_pool_query(
+    query: MoeNvfp4DecodeTcDirectPoolQuery, device
+) -> None:
+    if device is not None and device.compute_capability[0] < 12:
+        raise ValueError("NVFP4 decode TC direct-pool requires SM120+ hardware")
+    if query.num_experts <= 0:
+        raise ValueError("NVFP4 decode TC direct-pool requires positive num_experts")
+    if query.ids_dtype not in {"int32", "int64"}:
+        raise TypeError("NVFP4 decode TC direct-pool ids_dtype must be int32 or int64")
+    if query.weights_dtype not in {"float32", "bfloat16"}:
+        raise TypeError(
+            "NVFP4 decode TC direct-pool weights_dtype must be float32 or bfloat16"
+        )
+    if query.swiglu_limit is not None:
+        if (
+            not isinstance(query.swiglu_limit, (int, float))
+            or isinstance(query.swiglu_limit, bool)
+            or not math.isfinite(float(query.swiglu_limit))
+            or float(query.swiglu_limit) <= 0.0
+        ):
+            raise ValueError(
+                "NVFP4 decode TC direct-pool swiglu_limit must be a positive finite float or None"
+            )
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import nvfp4_decode_tc_supported
+
+    if not nvfp4_decode_tc_supported(
+        k=query.hidden_size,
+        inter=query.intermediate_size,
+        m=query.max_tokens,
+        top_k=query.top_k,
+        activation="silu",
+        w13_layout=query.w13_layout,
+    ):
+        raise ValueError(
+            "unsupported NVFP4 decode TC direct-pool geometry "
+            f"(max_tokens={query.max_tokens}, hidden_size={query.hidden_size}, "
+            f"intermediate_size={query.intermediate_size}, top_k={query.top_k}, "
+            f"w13_layout={query.w13_layout!r})"
+        )
+
+
 ROUTE_TUNING = make_fixed_contract(
     component_id="moe.route_topk", query_type=MoeRouteQuery, backend="triton"
 )
@@ -1405,6 +1485,16 @@ FC2_TUNING = make_fixed_contract(
     component_id="moe.fc2_w4a16", query_type=MoeFC2Query, backend="cutedsl"
 )
 FC2_TUNING = replace(FC2_TUNING, validate_query=_validate_fc2_query)
+
+NVFP4_DECODE_TC_DIRECT_POOL_TUNING = make_fixed_contract(
+    component_id="moe.nvfp4_decode_tc_direct_pool",
+    query_type=MoeNvfp4DecodeTcDirectPoolQuery,
+    backend="cutedsl",
+)
+NVFP4_DECODE_TC_DIRECT_POOL_TUNING = replace(
+    NVFP4_DECODE_TC_DIRECT_POOL_TUNING,
+    validate_query=_validate_nvfp4_decode_tc_direct_pool_query,
+)
 
 
 TUNING = TuningContract(
@@ -1419,7 +1509,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=79,
+    candidate_contract_version=80,
     knobs=(
         Knob(
             name="backend",
@@ -1572,9 +1662,11 @@ __all__ = [
     "TUNING",
     "ROUTE_TUNING",
     "FC2_TUNING",
+    "NVFP4_DECODE_TC_DIRECT_POOL_TUNING",
     "MoeDecodeConfig",
     "MoeDecodeQuery",
     "MoeRouteQuery",
     "MoeFC2Query",
+    "MoeNvfp4DecodeTcDirectPoolQuery",
     "validate_moe_decode_config",
 ]

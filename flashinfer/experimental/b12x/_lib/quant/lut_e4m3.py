@@ -136,61 +136,31 @@ def lut_e4m3_value_table_cpu() -> torch.Tensor:
     return result.contiguous()
 
 
-_LUT_E4M3_VALUE_TABLE_DEVICE: dict[tuple[str, int | None], torch.Tensor] = {}
-
-
-def _lut_e4m3_value_table_device(
-    device_type: str,
-    device_index: int | None,
-) -> torch.Tensor:
-    key = (device_type, device_index)
-    cached = _LUT_E4M3_VALUE_TABLE_DEVICE.get(key)
-    if cached is None:
-        device = torch.device(device_type, device_index)
-        cached = lut_e4m3_value_table_cpu().to(device=device).contiguous()
-        _LUT_E4M3_VALUE_TABLE_DEVICE[key] = cached
-    return cached
+_LUT_E4M3_VALUE_TABLE_CONSTANT = "quant.lut_e4m3_value_table"
+_LUT_E4M3_DIRECT_TABLE_CONSTANT = "quant.lut_e4m3_direct_table"
 
 
 def lut_e4m3_value_table(device: torch.device | str) -> torch.Tensor:
     """Return the process-lifetime 4 KiB value table for ``device``."""
+    from b12x._lib.device_constants import (
+        copy_to_device_constant,
+        get_device_constant,
+    )
 
-    resolved = torch.device(device)
-    index = resolved.index
-    if resolved.type == "cuda" and index is None:
-        index = torch.cuda.current_device()
-    return _lut_e4m3_value_table_device(resolved.type, index)
+    return get_device_constant(
+        _LUT_E4M3_VALUE_TABLE_CONSTANT,
+        device,
+        lambda dev, alloc: copy_to_device_constant(
+            lut_e4m3_value_table_cpu(), dev, allocate=alloc
+        ),
+    )
 
 
 def lut_e4m3_value_table_resident(device: torch.device | str) -> torch.Tensor | None:
     """Return the resident device table without materializing a missing entry."""
-    resolved = torch.device(device)
-    index = resolved.index
-    if resolved.type == "cuda" and index is None:
-        index = torch.cuda.current_device()
-    return _LUT_E4M3_VALUE_TABLE_DEVICE.get((resolved.type, index))
+    from b12x._lib.device_constants import lookup_device_constant
 
-
-_LUT_E4M3_DIRECT_TABLE_DEVICE: dict[tuple[str, int | None], torch.Tensor] = {}
-
-
-def _lut_e4m3_direct_table_device(
-    device_type: str,
-    device_index: int | None,
-    *,
-    allocate=None,
-) -> torch.Tensor:
-    key = (device_type, device_index)
-    cached = _LUT_E4M3_DIRECT_TABLE_DEVICE.get(key)
-    if cached is None:
-        device = torch.device(device_type, device_index)
-        cpu = lut_e4m3_direct_table_cpu()
-        if allocate is None:
-            cached = cpu.to(device=device).contiguous()
-        else:
-            cached = allocate(cpu.shape, dtype=cpu.dtype, device=device).copy_(cpu)
-        _LUT_E4M3_DIRECT_TABLE_DEVICE[key] = cached
-    return cached
+    return lookup_device_constant(_LUT_E4M3_VALUE_TABLE_CONSTANT, device)
 
 
 def lut_e4m3_direct_table(
@@ -205,21 +175,26 @@ def lut_e4m3_direct_table(
     with the value table, so lookups are bit-identical to the in-kernel
     decode.
     """
+    from b12x._lib.device_constants import (
+        copy_to_device_constant,
+        get_device_constant,
+    )
 
-    resolved = torch.device(device)
-    index = resolved.index
-    if resolved.type == "cuda" and index is None:
-        index = torch.cuda.current_device()
-    return _lut_e4m3_direct_table_device(resolved.type, index, allocate=allocate)
+    return get_device_constant(
+        _LUT_E4M3_DIRECT_TABLE_CONSTANT,
+        device,
+        lambda dev, alloc: copy_to_device_constant(
+            lut_e4m3_direct_table_cpu(), dev, allocate=alloc
+        ),
+        allocate=allocate,
+    )
 
 
 def lut_e4m3_direct_table_resident(device: torch.device | str) -> torch.Tensor | None:
     """Return the resident 192 KiB direct table without materializing a missing entry."""
-    resolved = torch.device(device)
-    index = resolved.index
-    if resolved.type == "cuda" and index is None:
-        index = torch.cuda.current_device()
-    return _LUT_E4M3_DIRECT_TABLE_DEVICE.get((resolved.type, index))
+    from b12x._lib.device_constants import lookup_device_constant
+
+    return lookup_device_constant(_LUT_E4M3_DIRECT_TABLE_CONSTANT, device)
 
 
 def _lut_e4m3_permutation(codewords: torch.Tensor, bits: int) -> torch.Tensor:

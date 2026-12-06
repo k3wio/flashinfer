@@ -334,38 +334,43 @@ def _unswizzled_block_scales(mat_bf16: torch.Tensor, fmt: str) -> torch.Tensor:
     return _ue8m0_scale_from_block_max(block_max, fmt_max)  # (rows, blocks) uint8
 
 
-# Cache: (fmt, device_str) -> (sorted unique values, bucketize bounds, codes)
-_FP6_ROUND_CACHE: dict[
-    tuple[str, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-] = {}
+_FP6_ROUND_TABLES_CONSTANT = "quant.fp6_round_tables"
 
 
 def _fp6_round_tables(
     fmt: str, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sorted unique FP6 values, midpoints, and a representative code per value."""
+    from b12x._lib.device_constants import (
+        copy_to_device_constant,
+        get_device_constant,
+    )
     from b12x._lib.fp6 import _decode_fp6_e2m3, _decode_fp6_e3m2
 
-    key = (fmt, str(device))
-    cached = _FP6_ROUND_CACHE.get(key)
-    if cached is not None:
-        return cached
-    decode = _decode_fp6_e3m2 if fmt == "e3m2" else _decode_fp6_e2m3
-    best: dict[float, int] = {}
-    for code in range(64):
-        val = decode(code)
-        prev = best.get(val)
-        # Prefer even mantissa LSB on value collisions (matches encode tie-break).
-        if prev is None or ((code & 1) == 0 and (prev & 1) == 1):
-            best[val] = code
-    vals_sorted = sorted(best.keys())
-    lut = torch.tensor(vals_sorted, dtype=torch.float32, device=device)
-    codes = torch.tensor(
-        [best[v] for v in vals_sorted], dtype=torch.uint8, device=device
-    )
-    bounds = (lut[1:] + lut[:-1]) * 0.5
-    _FP6_ROUND_CACHE[key] = (lut, bounds, codes)
-    return lut, bounds, codes
+    def _build(
+        dev: torch.device, alloc
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        decode = _decode_fp6_e3m2 if fmt == "e3m2" else _decode_fp6_e2m3
+        best: dict[float, int] = {}
+        for code in range(64):
+            val = decode(code)
+            prev = best.get(val)
+            # Prefer even mantissa LSB on value collisions (matches encode tie-break).
+            if prev is None or ((code & 1) == 0 and (prev & 1) == 1):
+                best[val] = code
+        vals_sorted = sorted(best.keys())
+        lut_cpu = torch.tensor(vals_sorted, dtype=torch.float32, device="cpu")
+        codes_cpu = torch.tensor(
+            [best[v] for v in vals_sorted], dtype=torch.uint8, device="cpu"
+        )
+        bounds_cpu = (lut_cpu[1:] + lut_cpu[:-1]) * 0.5
+        return (
+            copy_to_device_constant(lut_cpu, dev, allocate=alloc),
+            copy_to_device_constant(bounds_cpu, dev, allocate=alloc),
+            copy_to_device_constant(codes_cpu, dev, allocate=alloc),
+        )
+
+    return get_device_constant(_FP6_ROUND_TABLES_CONSTANT, device, _build, key=(fmt,))
 
 
 def _round_encode_fp6(

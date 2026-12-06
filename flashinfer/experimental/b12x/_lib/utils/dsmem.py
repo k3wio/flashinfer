@@ -21,6 +21,7 @@ from typing import Any
 
 import torch
 
+from b12x._lib.compile_plan import planning
 from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.utils.pdl import parse_pdl_env
 
@@ -81,6 +82,11 @@ def _driver_prohibited() -> bool:
     return _is_offline_compile_worker() or (
         os.environ.get("CUDA_VISIBLE_DEVICES") == "" and not torch.cuda.is_initialized()
     )
+
+
+def _occupancy_query_prohibited() -> bool:
+    """Return True when live CUDA cluster occupancy queries must be skipped."""
+    return _is_offline_compile_worker() or planning() or not torch.cuda.is_initialized()
 
 
 def _resolve_cu_stream(ordinal: int, stream: object | None = None):
@@ -278,12 +284,13 @@ def sm120_dsmem_context_key(
     env_var: str | None = "B12X_TC_GEMV_DSMEM_SPLIT",
     default: bool = False,
     stream: object | None = None,
-) -> tuple[bool, int]:
+) -> tuple[bool, int] | tuple[bool, int, bool]:
     """Return a hashable context key capturing active DSMEM toggle and SM partition.
 
     Intended for outer ``@program_cache(scope="preparation", context_key=...)``
-    factories so toggling DSMEM env vars or switching to a partitioned green
-    context never serves stale cached preparations.
+    factories so toggling DSMEM env vars, switching to a partitioned green
+    context, or crossing from compile planning into materialization never
+    serves stale cached preparations.
     """
     enabled = sm120_dsmem_split_enabled(
         device,
@@ -294,7 +301,8 @@ def sm120_dsmem_context_key(
     )
     if not enabled:
         return (False, 0)
-    return (True, get_active_sm_count(device, stream=stream))
+    sm_count = get_active_sm_count(device, stream=stream)
+    return (True, sm_count, True) if planning() else (True, sm_count)
 
 
 def dsmem_partials_smem_bytes(
@@ -488,7 +496,7 @@ def query_cluster_occupancy(
     compiled kernel, binding ``hStream`` so green-context SM partitions are
     respected.  Returns ``(0, 0)`` if the driver query fails.
     """
-    if _is_offline_compile_worker() or not torch.cuda.is_initialized():
+    if _occupancy_query_prohibited():
         return (0, 0)
     try:
         import cuda.bindings.driver as cuda
@@ -558,11 +566,14 @@ def validate_launcher_dsmem_cluster(
 ) -> bool:
     """Validate compiled DSMEM cluster launch feasibility and optional single-wave residency.
 
-    Returns ``True`` when the launcher has no attached CUDA binary (e.g. CPU
-    unit-test stubs) or when CUDA reports ``potential >= cluster_size`` and
-    ``active_clusters >= (grid_x if require_single_wave else 1)``.
+    Returns ``True`` during compile planning, inside offline compile workers,
+    before CUDA initialization, or when the launcher carries no program
+    dependencies. Otherwise loads any deferred program artifact and queries
+    CUDA cluster occupancy, requiring ``potential >= cluster_size`` and
+    ``active_clusters >= (grid_x if require_single_wave else 1)`` (failing
+    closed with ``False`` if an uncompiled deferred program cannot be loaded).
     """
-    if _is_offline_compile_worker() or not torch.cuda.is_initialized():
+    if _occupancy_query_prohibited():
         return True
     deps = getattr(launcher, "__b12x_dependencies__", None)
     if not deps:

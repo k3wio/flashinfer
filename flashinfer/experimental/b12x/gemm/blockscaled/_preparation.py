@@ -900,8 +900,8 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0") and (
             config.mode == "a16" or functional_mxfp8_quantization(query, config)
         ):
-            resident = _module__lib_dense_gemm_buffers._ALPHA_ONE_CACHE.get(
-                ("cuda", device.ordinal)
+            resident = _module__lib_dense_gemm_buffers.alpha_one_resident(
+                torch.device("cuda", device.ordinal)
             )
             persistent.append(
                 PersistentMemory(
@@ -913,11 +913,13 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 )
             )
         if query.recipe in IQ2_CODECS:
-            from b12x._lib.quant.iq2_xs import _DEVICE_TABLES
+            from b12x._lib.quant.iq2_xs import iq2_xs_execution_lut_resident
 
             selectors = config.tile_n != 4
-            resident = _DEVICE_TABLES.get(
-                ("cuda", device.ordinal, selectors, query.recipe)
+            resident = iq2_xs_execution_lut_resident(
+                torch.device("cuda", device.ordinal),
+                selectors=selectors,
+                codec=query.recipe,
             )
             persistent.append(
                 PersistentMemory(
@@ -1546,8 +1548,8 @@ def _plan_fixed(query, *, invocation=FrozenMapping(), override=None):
         p, use_block = lower(device)
         entries = []
         if p.alpha_is_one:
-            resident = _module__lib_dense_gemm_buffers._ALPHA_ONE_CACHE.get(
-                ("cuda", device.ordinal)
+            resident = _module__lib_dense_gemm_buffers.alpha_one_resident(
+                torch.device("cuda", device.ordinal)
             )
             entries.append(
                 PersistentMemory(
@@ -1560,12 +1562,11 @@ def _plan_fixed(query, *, invocation=FrozenMapping(), override=None):
             )
         if query.recipe == "tensor_fp8":
             key = ("cuda", device.ordinal, query.max_rows, query.padded_in_features)
-            table = (
-                _linear._UNIT_BLOCK_SCALE_CACHE
+            resident = (
+                _linear._unit_activation_block_scale_resident(*key)
                 if use_block
-                else _linear._UNIT_SCALE_MMA_CACHE
+                else _linear._unit_scale_mma_resident(*key)
             )
-            resident = table.get(key)
             needed = (
                 query.max_rows * (query.padded_in_features // 128) * 4
                 if use_block

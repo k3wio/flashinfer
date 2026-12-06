@@ -141,7 +141,11 @@ class _CompiledLauncher:
 
 @pytest.mark.parametrize("score_func", ["softmax", "sqrtsoftplus", "sigmoid"])
 @pytest.mark.parametrize("with_bias", [False, True])
-def test_prepared_route_uses_complete_positional_abi(score_func, with_bias):
+@pytest.mark.parametrize("sm_version", [90, 120])
+def test_prepared_route_uses_complete_positional_abi(
+    monkeypatch, score_func, with_bias, sm_version
+):
+    monkeypatch.setattr(routing, "get_sm_version", lambda _dev: sm_version)
     logits = _TensorMetadata((7, 384), torch.bfloat16, (400, 1))
     selected = _TensorMetadata((7, 6), torch.float32, (9, 1))
     ids = _TensorMetadata((7, 6), torch.int32, (8, 1))
@@ -192,13 +196,15 @@ def test_prepared_route_uses_complete_positional_abi(score_func, with_bias):
                 with_bias,
                 with_bias,
                 False,
+                sm_version >= 120,
             ),
             None,
         )
     ]
 
 
-def test_unprepared_route_preserves_jit_arguments(monkeypatch):
+@pytest.mark.parametrize("sm_version", [90, 120])
+def test_unprepared_route_preserves_jit_arguments(monkeypatch, sm_version):
     calls = []
 
     class JitLauncher:
@@ -206,6 +212,7 @@ def test_unprepared_route_preserves_jit_arguments(monkeypatch):
             return lambda *args, **kwargs: calls.append((grid, args, kwargs))
 
     monkeypatch.setattr(routing, "_route_topk_kernel", JitLauncher())
+    monkeypatch.setattr(routing, "get_sm_version", lambda _dev: sm_version)
     logits = _TensorMetadata((1, 128), torch.float32, (128, 1))
     selected = _TensorMetadata((1, 2), torch.float32, (2, 1))
     ids = _TensorMetadata((1, 2), torch.int32, (2, 1))
@@ -223,6 +230,7 @@ def test_unprepared_route_preserves_jit_arguments(monkeypatch):
         "HAS_CORRECTION_BIAS": False,
         "HAS_IMAGE_BIAS": False,
         "HAS_VALID_TOKENS": False,
+        "USE_PDL": sm_version >= 120,
         "num_warps": 4,
     }
 

@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from b12x._lib.dense_gemm.buffers import _cached_alpha_one
 from b12x._lib.dense_gemm.config import _WO_SPARK_MAX_SMS
 from b12x._lib.dense_gemm.policy import _select_default_dense_gemm_plan
 from b12x._lib.dense_gemm.execution import dense_gemm, dense_gemm_fused_quant_a
@@ -50,7 +51,6 @@ if _WO_QUANT_CHUNKS_PER_PROGRAM not in (1, 2, 4, 8, 16, 32, 64):
         "B12X_WO_QUANT_CHUNKS_PER_PROGRAM must be one of 1, 2, 4, 8, 16, 32, or 64, got "
         f"{_WO_QUANT_CHUNKS_PER_PROGRAM}"
     )
-_ALPHA_ONE_CACHE: dict[tuple[str, int | None], torch.Tensor] = {}
 
 _WO_QUANTIZER_CACHE: dict[tuple[object, ...], "_WOQuantizers"] = {}
 _WO_QUANTIZER_CACHE_LOCK = RLock()
@@ -475,18 +475,6 @@ def _wo_quant_chunks_per_program(
     while chunks % chunks_per_program:
         chunks_per_program //= 2
     return chunks_per_program
-
-
-def _cached_alpha_one(device: torch.device | str) -> torch.Tensor:
-    resolved = torch.device(device)
-    if resolved.type == "cuda" and resolved.index is None:
-        resolved = torch.device("cuda", torch.cuda.current_device())
-    key = (resolved.type, resolved.index)
-    alpha = _ALPHA_ONE_CACHE.get(key)
-    if alpha is None or alpha.device != resolved:
-        alpha = torch.ones((1,), dtype=torch.float32, device=resolved)
-        _ALPHA_ONE_CACHE[key] = alpha
-    return alpha
 
 
 @triton.jit

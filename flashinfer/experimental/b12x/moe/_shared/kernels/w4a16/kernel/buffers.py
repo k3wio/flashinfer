@@ -5,23 +5,20 @@ from __future__ import annotations
 import torch
 
 
-_ROT_SCALES_DUMMY: dict[object, torch.Tensor] = {}
+_ROT_SCALES_DUMMY_CONSTANT = "w4a16.rot_scales_dummy"
 
 
 def _rot_scales_dummy(device: torch.device) -> torch.Tensor:
     """Tiny fp16 placeholder for the rot_scales kernel slot when the
     intermediate-rotation epilogue is disabled (never dereferenced by the
     const_expr-gated kernel; keeps one compiled signature across all layouts)."""
-    t = _ROT_SCALES_DUMMY.get(device)
-    if t is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "W4A16 rotation placeholder is not initialized for CUDA graph "
-                "capture; prewarm the planned launch before capturing"
-            )
-        t = torch.zeros(1, dtype=torch.float16, device=device)
-        _ROT_SCALES_DUMMY[device] = t
-    return t
+    from b12x._lib.device_constants import get_device_constant
+
+    return get_device_constant(
+        _ROT_SCALES_DUMMY_CONSTANT,
+        device,
+        lambda dev, alloc: alloc((1,), dtype=torch.float16, device=dev).zero_(),
+    )
 
 
 def _get_c_tmp(

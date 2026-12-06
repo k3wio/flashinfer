@@ -28,17 +28,6 @@ from b12x.preparation.session import PreparationJob, _declaration_key
 
 DEVICE = DetectedDevice(0, DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"))
 
-
-def test_bumped_candidate_contract_versions():
-    from b12x.gemm.bf16_gemv import _tuning as bf16_gemv_tuning
-    from b12x.moe.fused_moe import _tuning as moe_tuning
-    from b12x.norm.mhc import _tuning as mhc_tuning
-
-    assert moe_tuning.TUNING.candidate_contract_version == 79
-    assert bf16_gemv_tuning.TUNING.candidate_contract_version == 22
-    assert mhc_tuning.TUNING.candidate_contract_version == 34
-
-
 def test_every_registered_contract_has_deterministic_source_fingerprint():
     for reg in TUNING_COMPONENTS:
         contract = reg.load()

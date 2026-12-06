@@ -30,24 +30,23 @@
 
 import torch
 
+from b12x._lib.device_constants import get_device_constant, lookup_device_constant
 
-_ALPHA_ONE_CACHE: dict = {}
+_ALPHA_ONE_CONSTANT_NAME = "dense.alpha_one"
 
 
 def _cached_alpha_one(device: torch.device | str) -> torch.Tensor:
-    # Per-device cached scalar-one alpha, to avoid a per-call torch.ones((1,))
-    # host/device alloc on the generic FP8 dense-GEMM path. Mirrors
-    # wo_projection._cached_alpha_one (not imported -- wo_projection imports
-    # dense, so importing back would be circular).
-    resolved = torch.device(device)
-    if resolved.type == "cuda" and resolved.index is None:
-        resolved = torch.device("cuda", torch.cuda.current_device())
-    key = (resolved.type, resolved.index)
-    alpha = _ALPHA_ONE_CACHE.get(key)
-    if alpha is None or alpha.device != resolved:
-        alpha = torch.ones((1,), dtype=torch.float32, device=resolved)
-        _ALPHA_ONE_CACHE[key] = alpha
-    return alpha
+    """Return the per-device scalar-one alpha registered as a persistent constant."""
+    return get_device_constant(
+        _ALPHA_ONE_CONSTANT_NAME,
+        device,
+        lambda dev, alloc: alloc((1,), dtype=torch.float32, device=dev).fill_(1.0),
+    )
+
+
+def alpha_one_resident(device: torch.device | str) -> torch.Tensor | None:
+    """Return the resident scalar-one alpha without allocating a missing entry."""
+    return lookup_device_constant(_ALPHA_ONE_CONSTANT_NAME, device)
 
 
 def _empty_dense_gemm_output(

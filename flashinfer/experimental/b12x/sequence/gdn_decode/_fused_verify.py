@@ -2243,13 +2243,11 @@ class FusedVerifyBinding:
         device,
         *,
         decay_mode="kda",
-        q_norm_scratch=None,
     ):
         self.binding, self.conv, self._launch, self._args = binding, conv, launch, args
         self._build_args = build_args
         self.device = device
         self.decay_mode = decay_mode
-        self._q_norm_scratch = q_norm_scratch
 
     def _invoke(self, args, scale, lower_bound, eps):
         stream = current_cuda_stream()
@@ -2592,6 +2590,7 @@ def plan_kda_fused_verify(
     """
     from b12x._lib.compile_plan import attach_programs, load_programs
     from b12x._lib.compile_pool import CompileJob
+    from b12x._lib.scratch import ScratchBufferSpec
     from b12x.preparation import MemoryRequirements
     from b12x.preparation.types import custom_plan
     from ._tuning import GdnQuery, TUNING as GDN_TUNING
@@ -2647,6 +2646,17 @@ def plan_kda_fused_verify(
         raise ValueError(
             f"fused verify requires {expected_channels} channels and BF16 rounding"
         )
+    query_max_seqs = getattr(query, "max_seqs", None)
+    conv_max_seqs = getattr(cq, "max_seqs", None)
+    if query_max_seqs is not None and conv_max_seqs is not None:
+        if int(query_max_seqs) != int(conv_max_seqs):
+            raise ValueError(
+                "fused KDA verify requires matching request capacity between recurrence and conv plans"
+            )
+    elif decay_mode == "scalar_gdn":
+        raise ValueError(
+            "fused scalar-GDN verify requires max_seqs on both recurrence and conv plans"
+        )
     if query.state_index_columns > 8:
         raise ValueError(
             "fused KDA verify requires a verify window of at most 8 tokens"
@@ -2688,11 +2698,35 @@ def plan_kda_fused_verify(
                 weight_dtype_name,
                 norm_dtype_name,
                 CompileJob.DEVICE_ORDINAL,
-                decay_mode,
-                bool(round_normalized),
-                eff_record_width,
+                decay_mode=decay_mode,
+                round_normalized=bool(round_normalized),
+                record_width=eff_record_width,
             ),
         )
+
+    def memory_requirements(_config, detected_device):
+        if decay_mode == "scalar_gdn" and _use_parallel_scalar_gdn(query):
+            target_device = (
+                torch.device("cuda", detected_device.ordinal)
+                if detected_device is not None and detected_device.ordinal is not None
+                else device
+            )
+            return MemoryRequirements(
+                scratch=(
+                    ScratchBufferSpec(
+                        name="q_norm_scratch",
+                        shape=(
+                            int(query.max_seqs),
+                            int(query.key_heads),
+                            int(eff_record_width),
+                            128,
+                        ),
+                        dtype=torch.float32,
+                        device=target_device,
+                    ),
+                )
+            )
+        return MemoryRequirements()
 
     def materialize(_selection, detected_device):
         launch = _compile_fused_verify(
@@ -2721,7 +2755,7 @@ def plan_kda_fused_verify(
         device=device,
         dependencies=tuple(dependencies),
         compile_jobs=compile_jobs,
-        memory_requirements=lambda _config, _device: MemoryRequirements(),
+        memory_requirements=memory_requirements,
         materialize=materialize,
     )
 
@@ -3089,23 +3123,19 @@ def _prepare_scalar_gdn(
             )
 
     q_norm_shape = (capacity, query.key_heads, record_width, 128)
-    fallback_q_norm = None
-    if isinstance(launch, _ScalarGdnParallelLaunches):
-        if getattr(binding, "q_norm_scratch", None) is None and (
-            retain_examples or getattr(binding, "output", None) is not None
-        ):
-            fallback_q_norm = torch.empty(
-                q_norm_shape, dtype=torch.float32, device=binding.output.device
-            )
 
     def _resolve_q_norm(dyn_binding, tensors):
         from ._impl import _overlaps, _paged_overlaps
 
         q_norm = getattr(dyn_binding, "q_norm_scratch", None)
         if q_norm is None:
-            q_norm = fallback_q_norm
+            raise ValueError(
+                f"fused scalar-GDN parallel verify requires caller-supplied q_norm_scratch "
+                f"with shape {q_norm_shape}, float32, contiguous inner dims, and 16-byte alignment "
+                "(declared via plan_kda_fused_verify().scratch_specs())"
+            )
         if (
-            q_norm is None
+            not isinstance(q_norm, torch.Tensor)
             or q_norm.dtype != torch.float32
             or tuple(q_norm.shape) != q_norm_shape
             or q_norm.device != dyn_binding.output.device
@@ -3210,6 +3240,12 @@ def _prepare_scalar_gdn(
             binding.output.shape[0],
         )
 
+    if (
+        not retain_examples
+        and isinstance(launch, _ScalarGdnParallelLaunches)
+        and getattr(binding, "q_norm_scratch", None) is not None
+    ):
+        _resolve_q_norm(binding, examples)
     args = build_args(binding, conv) if retain_examples else None
     return FusedVerifyBinding(
         binding if retain_examples else None,
@@ -3219,7 +3255,6 @@ def _prepare_scalar_gdn(
         build_args,
         binding.output.device,
         decay_mode="scalar_gdn",
-        q_norm_scratch=fallback_q_norm,
     )
 
 
@@ -3512,7 +3547,10 @@ def prepare_kda_fused_verify(
 
     When ``plan`` (from ``plan_kda_fused_verify``) is prepared through
     ``PreparationSession``, this function reuses its compiled launcher without
-    compiling outside the session.
+    compiling outside the session. For parallel ``decay_mode='scalar_gdn'``
+    execution, callers must supply ``binding.q_norm_scratch`` matching the
+    ``q_norm_scratch`` buffer declared by
+    ``plan_kda_fused_verify(...).scratch_specs()``.
 
     With ``retain_examples=False`` the binding keeps only compiled programs and
     tensor metadata. Supply ``binding`` and ``conv`` to ``run_kda_fused_verify``

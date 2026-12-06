@@ -26,6 +26,7 @@ from torch.profiler import record_function
 
 from b12x._lib.compile_plan import launch_triton, planning
 from b12x._lib.program_cache import register_program_cache
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.compiler import (
     KernelCompileSpec,
     compile as b12x_compile,
@@ -132,7 +133,9 @@ _DYNAMIC_SLICE_CHUNK = 1
 _DYNAMIC_WORK_SOURCE_ENV = "B12X_DYNAMIC_WORK_SOURCE"
 _DYNAMIC_WORK_SOURCE_DEFAULT = "materialized_queue"
 _DYNAMIC_EXTERNAL_ROUTE_PLAN_ENV = "B12X_DYNAMIC_EXTERNAL_ROUTE_PLAN"
-_DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS = 256
+_DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS = 4096
+_DYNAMIC_EXTERNAL_ROUTE_PLAN_BLOCK_ROUTES = 256
+_DYNAMIC_COMPACT_W4A8_EXTERNAL_ROUTE_PLAN_MAX_ROWS = 256
 _DYNAMIC_PREQUANT_EXTERNAL_ROUTE_PLAN_MAX_ROWS = 131072
 _PREQUANT_ROUTE_HIST_BLOCK = 1024
 _PREQUANT_ROUTE_SCATTER_BLOCK = 256
@@ -2227,6 +2230,7 @@ def _dynamic_route_plan_kernel(
     TILE_M: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_ROUTES: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Initialize grouped routing and its resident-grid barrier in one CTA."""
     tl.store(barrier_count, 0)
@@ -2238,15 +2242,23 @@ def _dynamic_route_plan_kernel(
     tl.store(row_counts + experts, 0, mask=expert_mask)
     tl.debug_barrier()
 
-    routes = tl.arange(0, BLOCK_ROUTES)
-    expert_ids = tl.load(
-        topk_ids + routes,
-        mask=routes < live_routes,
-        other=-1,
-    )
-    valid = (routes < live_routes) & (expert_ids >= 0) & (expert_ids < NUM_EXPERTS)
-    expert_ids = tl.where(valid, expert_ids, -1).to(tl.int32)
-    tl.atomic_add(row_counts + expert_ids, 1, mask=valid, sem="relaxed")
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+
+    offs = tl.arange(0, BLOCK_ROUTES)
+    base = 0
+    while base < live_routes:
+        routes = base + offs
+        in_range = routes < live_routes
+        expert_ids = tl.load(
+            topk_ids + routes,
+            mask=in_range,
+            other=-1,
+        )
+        valid = in_range & (expert_ids >= 0) & (expert_ids < NUM_EXPERTS)
+        expert_ids = tl.where(valid, expert_ids, 0).to(tl.int32)
+        tl.atomic_add(row_counts + expert_ids, 1, mask=valid, sem="relaxed")
+        base += BLOCK_ROUTES
     tl.debug_barrier()
 
     counts = tl.load(row_counts + experts, mask=expert_mask, other=0)
@@ -2255,6 +2267,8 @@ def _dynamic_route_plan_kernel(
     inclusive = tl.cumsum(tiles, axis=0)
     tl.store(expert_tile_base + experts, inclusive - tiles, mask=expert_mask)
     tl.store(expert_tile_base + NUM_EXPERTS, tl.sum(tiles, axis=0))
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -2445,15 +2459,45 @@ def _dynamic_external_route_plan_supported(
         and _dynamic_work_source() in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
     ):
         return True
+    max_rows = (
+        _DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS
+        if qm == "nvfp4"
+        else _DYNAMIC_COMPACT_W4A8_EXTERNAL_ROUTE_PLAN_MAX_ROWS
+    )
     return bool(
         (qm == "nvfp4" or (qm == "w4a8_mx" and w4a8_n64_repacked))
         and activation == "silu"
         and int(planned_tile_m) == 16
-        and 0 < int(routed_rows) <= _DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS
+        and 0 < int(routed_rows) <= max_rows
         and dynamic_route_mode == "grouped"
         and not deterministic_output
         and _dynamic_work_source() in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
     )
+
+
+def _dynamic_pdl_supported(
+    *,
+    external_route_plan: bool,
+    quant_mode: str,
+    activation: str,
+) -> bool:
+    """Return whether a dynamic MoE specialization supports consumer PDL."""
+    return bool(external_route_plan and quant_mode == "nvfp4" and activation == "silu")
+
+
+def _dynamic_pdl_enabled(
+    device: int | torch.device | str,
+    *,
+    external_route_plan: bool,
+    quant_mode: str,
+    activation: str,
+) -> bool:
+    """Return whether consumer-side SM120 PDL is enabled for dynamic MoE."""
+    return _dynamic_pdl_supported(
+        external_route_plan=external_route_plan,
+        quant_mode=quant_mode,
+        activation=activation,
+    ) and sm120_consumer_pdl_enabled(device, default=True)
 
 
 def _w4a8_dynamic_materialized_enabled(
@@ -3184,6 +3228,23 @@ def _heuristic_moe_decode_config(
             and query.routed_rows > _DIRECT_ROUTING_MAX_ROUTED_ROWS
         ):
             backend = "dynamic"
+    capability = (
+        device.compute_capability
+        if device is not None
+        else _current_compute_capability()
+    )
+    if (
+        backend == "micro"
+        and capability == (12, 0)
+        and query.quant_mode == "nvfp4"
+        and query.activation == "silu"
+        and query.output_layout == "token"
+        and not query.deterministic_output
+        and query.shared_input_scales
+        and query.num_tokens >= 6
+        and query.routed_rows >= 48
+    ):
+        backend = "dynamic"
     dynamic_tile_m = None
     dynamic_route_mode = None
     if backend == "dynamic":
@@ -3269,13 +3330,23 @@ def _heuristic_moe_decode_config(
         )
     ):
         route_planner = "triton"
+    elif (
+        backend == "dynamic"
+        and capability == (12, 0)
+        and query.quant_mode == "nvfp4"
+        and query.output_layout == "token"
+        and _dynamic_external_route_plan_supported(
+            quant_mode=query.quant_mode,
+            activation=query.activation,
+            routed_rows=query.routed_rows,
+            planned_tile_m=dynamic_tile_m,
+            dynamic_route_mode=dynamic_route_mode,
+            deterministic_output=bool(query.deterministic_output),
+        )
+    ):
+        route_planner = "triton"
     max_active_clusters = None
     micro_fc1_tile_n = 128
-    capability = (
-        device.compute_capability
-        if device is not None
-        else _current_compute_capability()
-    )
     if (
         backend == "micro"
         and capability == (12, 1)
@@ -4415,9 +4486,13 @@ def _plan_core_workspace(
         and routed_rows == direct_micro_tokens * num_topk
         and direct_micro_token_supported
     )
-    barrier_slots = max(1, routed_rows)
-    if direct_micro_candidate:
-        barrier_slots = max(barrier_slots, routed_rows + direct_micro_tokens * 16)
+    if implementation == "dynamic":
+        # Dynamic kernels use only slot 0 of barrier_count / barrier_epoch.
+        barrier_slots = 1
+    else:
+        barrier_slots = max(1, routed_rows)
+        if direct_micro_candidate:
+            barrier_slots = max(barrier_slots, routed_rows + direct_micro_tokens * 16)
     common_specs = (
         _TensorAllocSpec("row_counts", (state_E,), torch.int32, init="zeros"),
         _TensorAllocSpec("barrier_count", (barrier_slots,), torch.int32, init="zeros"),
@@ -4692,6 +4767,11 @@ def _plan_core_workspace(
         dynamic_route_mode=dynamic_route_mode,
         tensor_specs=common_specs
         + (
+            # Keep volatile launch-control scalars immediately after
+            # barrier_count/barrier_epoch so _zero_launch_control clears all
+            # four in one contiguous DMA memset.
+            _TensorAllocSpec("producers_done_count", (1,), torch.int32, init="zeros"),
+            _TensorAllocSpec("task_head", (1,), torch.int32, init="zeros"),
             _TensorAllocSpec(
                 "token_map", (dynamic_rows_padded,), torch.int32, init="zeros"
             ),
@@ -4721,9 +4801,7 @@ def _plan_core_workspace(
             _TensorAllocSpec("input_gs", (weight_E,), torch.float32),
             _TensorAllocSpec("down_input_scale", (weight_E,), torch.float32),
             _TensorAllocSpec("pair_head", (1,), torch.int32, init="zeros"),
-            _TensorAllocSpec("producers_done_count", (1,), torch.int32, init="zeros"),
             _TensorAllocSpec("all_work_published", (1,), torch.int32, init="zeros"),
-            _TensorAllocSpec("task_head", (1,), torch.int32, init="zeros"),
             _TensorAllocSpec("task_tail", (1,), torch.int32, init="zeros"),
             _TensorAllocSpec(
                 "task_ready", (dynamic_max_tasks,), torch.int32, init="zeros"
@@ -12326,6 +12404,7 @@ def _get_dynamic_kernel(
     trellis_intermediate_hadamard: bool = False,
     planned_tile_m: int | None = None,
     planned_num_tokens: int | None = None,
+    use_pdl: bool = False,
 ):
     """Resolve, compile, and cache the dynamic MoE kernel specialization for this
     launch geometry.
@@ -12365,6 +12444,14 @@ def _get_dynamic_kernel(
     # w4a8 is self-ranging; the dynamic per-tile FC2 scale does not apply.
     dynamic_down_scale = _dynamic_down_scale_enabled() and not is_w4a8
     work_source = _dynamic_work_source()
+    use_pdl = bool(
+        use_pdl
+        and _dynamic_pdl_supported(
+            external_route_plan=external_route_plan,
+            quant_mode=quant_mode,
+            activation=activation_spec.activation,
+        )
+    )
     # Tile planner (same routed_rows as the scratch plan -> consistent choice).
     mma_tiler_mn = _select_dynamic_tile_mn(
         m * num_topk,
@@ -12466,6 +12553,7 @@ def _get_dynamic_kernel(
         bool(trellis_intermediate_hadamard),
         *(("csf_inline_scales",) if csf_inline_scales else ()),
         *(("prequantized_input",) if prequantized_input else ()),
+        *(("use_pdl",) if use_pdl else ()),
     )
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
@@ -12524,6 +12612,8 @@ def _get_dynamic_kernel(
     kernel_kwargs["direct_routing"] = bool(direct_routing)
     if external_route_plan:
         kernel_kwargs["external_route_plan"] = True
+    if use_pdl:
+        kernel_kwargs["use_pdl"] = True
     if is_w4a8 and int(trellis_bits) > 0:
         kernel_kwargs["quant_recipe"] = "w4a8_trellis"
         kernel_kwargs["w4a8_repacked"] = True
@@ -12826,6 +12916,40 @@ def _get_dynamic_kernel(
     return compiled, mac
 
 
+def _zero_launch_control(*tensors: torch.Tensor) -> None:
+    """Zero volatile launch-control scalars in one DMA memset when adjacent."""
+    first = tensors[0]
+    if (
+        len(tensors) > 1
+        and first.is_cuda
+        and all(
+            t.is_contiguous() and t.device == first.device and t.nbytes > 0
+            for t in tensors
+        )
+    ):
+        expected = first.data_ptr()
+        adjacent = True
+        for tensor in tensors:
+            if tensor.data_ptr() != expected:
+                adjacent = False
+                break
+            expected += align_up(tensor.nbytes, max(16, tensor.element_size()))
+        if adjacent:
+            span = tensors[-1].data_ptr() + tensors[-1].nbytes - first.data_ptr()
+            with torch.cuda.device(first.device):
+                cu_stream = cuda.CUstream(
+                    torch.cuda.current_stream(first.device).cuda_stream
+                )
+                res = cuda.cuMemsetD8Async(first.data_ptr(), 0, span, cu_stream)
+            if res[0] != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(
+                    f"cuMemsetD8Async failed for launch control words: {res[0]}"
+                )
+            return
+    for tensor in tensors:
+        tensor.zero_()
+
+
 def _launch_dynamic_flat(
     *,
     packed_a_view: torch.Tensor,
@@ -13114,6 +13238,12 @@ def _launch_dynamic_flat(
             blocks_per_sm=blocks_per_sm,
             reserve_sms=reserve_sms,
         )
+    use_pdl = _dynamic_pdl_enabled(
+        a.device,
+        external_route_plan=external_route_plan,
+        quant_mode=quant_mode,
+        activation=activation,
+    )
     # Do not enlarge this grid beyond the measured resident count: the fused
     # kernel has a resident-grid barrier, so over-launching would deadlock.
     # Native gate scales are E4M3 views; absent storage uses int32 routing scratch.
@@ -13151,12 +13281,15 @@ def _launch_dynamic_flat(
         trellis_intermediate_hadamard=trellis_intermediate_hadamard,
         planned_tile_m=planned_tile_m,
         planned_num_tokens=planned_num_tokens,
+        use_pdl=use_pdl,
     )
     if volatile_launch_state and not external_route_plan:
-        barrier_count.zero_()
-        barrier_epoch.zero_()
-        task_head.zero_()
-        producers_done_count.zero_()
+        _zero_launch_control(
+            barrier_count,
+            barrier_epoch,
+            producers_done_count,
+            task_head,
+        )
 
     if external_route_plan:
         block_e = 1 << (int(E) - 1).bit_length()
@@ -13257,8 +13390,10 @@ def _launch_dynamic_flat(
                 NUM_EXPERTS=E,
                 TILE_M=selected_tile_m,
                 BLOCK_E=block_e,
-                BLOCK_ROUTES=_DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS,
+                BLOCK_ROUTES=_DYNAMIC_EXTERNAL_ROUTE_PLAN_BLOCK_ROUTES,
+                USE_PDL=use_pdl,
                 num_warps=8,
+                launch_pdl=use_pdl,
             )
 
     def _gptr(dtype, t, align=16):
@@ -14172,8 +14307,7 @@ def _launch_compact_micro_flat(
     ):
         raise RuntimeError("compiled direct micro MoE kernel cannot launch")
     if volatile_launch_state:
-        barrier_count.zero_()
-        barrier_epoch.zero_()
+        _zero_launch_control(barrier_count, barrier_epoch)
     micro_cls.launch(
         compiled,
         x=a,
@@ -15391,6 +15525,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         return scatter_output
 
     if impl == "micro" and quant_mode == "nvfp4" and plan.decode_config.nvfp4_decode_tc:
+        if inline_scales is not None:
+            raise ValueError("nvfp4_decode_tc does not support inline CSF scales")
         from b12x.moe._shared.kernels.nvfp4_decode_tc import (
             launch_nvfp4_decode_tc,
         )
@@ -15421,6 +15557,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             fast_math=bool(fast_math),
             compiled=compiled_tc,
+            max_tokens=plan.max_rows // num_topk,
         )
         return scatter_output
 

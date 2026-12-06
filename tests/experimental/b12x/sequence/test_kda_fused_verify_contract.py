@@ -520,6 +520,53 @@ def test_plan_scalar_gdn_fused_verify_contract():
     assert plan.query.decay_mode == "scalar_gdn"
     assert plan.query.round_normalized is True
     assert plan.query.record_width == window
+    specs = plan.scratch_specs()
+    assert len(specs) == 1
+    assert specs[0].name == "q_norm_scratch"
+    assert specs[0].shape == (seqs, kh, window, 128)
+    assert specs[0].dtype == torch.float32
+    assert specs[0].device == torch.device("cpu")
+
+    equal_channels = 3 * kh * 128
+    equal_conv_state = torch.empty(
+        (slots, equal_channels, 3 + spec), dtype=torch.bfloat16
+    )
+    equal_conv_weight = torch.empty((equal_channels, 4), dtype=torch.bfloat16)
+    equal_conv_plan = short_conv.plan(
+        short_conv.Caps(
+            device=torch.device("cpu"),
+            mode="decode",
+            channels=equal_channels,
+            kernel_size=4,
+            max_tokens=tokens,
+            max_seqs=seqs,
+            max_state_slots=slots,
+            max_speculative_tokens=spec,
+        ),
+        invocation=short_conv.invocation_from_tensors(
+            x=torch.empty((tokens, equal_channels), dtype=torch.bfloat16),
+            conv_weight=equal_conv_weight,
+            query_start_loc=torch.zeros((seqs + 1,), dtype=torch.int32),
+            state_slot_ids=torch.zeros((seqs,), dtype=torch.int64),
+            state_is_fresh=torch.zeros((seqs,), dtype=torch.bool),
+            num_accepted_tokens=torch.ones((seqs,), dtype=torch.int32),
+            num_seqs=torch.zeros((1,), dtype=torch.int32),
+            num_tokens=torch.zeros((1,), dtype=torch.int32),
+            conv_state=equal_conv_state,
+            out=torch.empty((tokens, equal_channels), dtype=torch.bfloat16),
+        ),
+    )
+    equal_plan = fused.plan_kda_fused_verify(
+        replace(query, value_heads=kh),
+        equal_conv_plan,
+        conv_weight=equal_conv_weight,
+        norm_weight=norm_weight,
+        conv_state=equal_conv_state,
+        decay_mode="scalar_gdn",
+        round_normalized=True,
+        record_width=window,
+    )
+    assert equal_plan.scratch_specs() == ()
 
     with pytest.raises(ValueError, match="decay_mode"):
         fused.plan_kda_fused_verify(
@@ -539,4 +586,151 @@ def test_plan_scalar_gdn_fused_verify_contract():
             conv_state=conv_state,
             decay_mode="scalar_gdn",
             record_width=window - 1,
+        )
+    with pytest.raises(ValueError, match="matching request capacity"):
+        fused.plan_kda_fused_verify(
+            replace(query, max_seqs=seqs + 1),
+            conv_plan,
+            conv_weight=conv_weight,
+            norm_weight=norm_weight,
+            conv_state=conv_state,
+            decay_mode="scalar_gdn",
+            round_normalized=True,
+            record_width=window,
+        )
+
+
+def test_parallel_scalar_gdn_requires_caller_q_norm_scratch_without_fallback(
+    monkeypatch,
+):
+    kh, vh, window, tokens, seqs, slots, spec = 2, 6, 4, 8, 2, 4, 3
+    channels = (2 * kh + vh) * 128
+    bf16 = lambda *shape: torch.empty(shape, dtype=torch.bfloat16)
+    query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32)
+    num_accepted_tokens = torch.ones((seqs,), dtype=torch.int32)
+    num_seqs = torch.tensor([seqs], dtype=torch.int32)
+    num_tokens = torch.tensor([tokens], dtype=torch.int32)
+
+    query = GdnQuery(
+        gate_activation="silu",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=kh,
+        value_heads=vh,
+        max_seqs=seqs,
+        max_tokens=tokens,
+        state_index_columns=window,
+        max_state_slots=slots,
+        null_state_index=0,
+        a_log_dtype="float32",
+        dt_bias_dtype="float32",
+        norm_weight_dtype="bfloat16",
+        state_indices_dtype="int64",
+    )
+    cq = ShortConvQuery(
+        mode="decode",
+        channels=channels,
+        kernel_size=4,
+        dilation=1,
+        max_tokens=tokens,
+        max_seqs=seqs,
+        max_state_slots=slots,
+        max_speculative_tokens=spec,
+    )
+    binding = SimpleNamespace(
+        query=query,
+        a=bf16(tokens, vh),
+        b=bf16(tokens, vh),
+        A_log=torch.zeros((vh,), dtype=torch.float32),
+        dt_bias=torch.zeros((vh,), dtype=torch.float32),
+        recurrent_state=torch.zeros((slots, vh, 128, 128), dtype=torch.float32),
+        query_start_loc=query_start_loc,
+        num_accepted_tokens=num_accepted_tokens,
+        state_indices=torch.ones((seqs, window), dtype=torch.int64),
+        num_seqs=num_seqs,
+        num_tokens=num_tokens,
+        output=bf16(tokens, vh, 128),
+        z=bf16(tokens, vh, 128),
+        norm_weight=bf16(128),
+        delta_cache=torch.empty((slots, vh, window, 128), dtype=torch.float32),
+        keys_cache=torch.empty((slots, kh, window, 128), dtype=torch.float32),
+        decay_cache=torch.empty((slots, vh, window), dtype=torch.float32),
+    )
+    conv = SimpleNamespace(
+        query=cq,
+        x=bf16(tokens, channels),
+        conv_weight=bf16(channels, 4),
+        state_slot_ids=torch.ones((seqs,), dtype=torch.int64),
+        state_is_fresh=torch.zeros((seqs,), dtype=torch.bool),
+        num_accepted_tokens=num_accepted_tokens,
+        conv_state=bf16(slots, channels, 3 + spec),
+        query_start_loc=query_start_loc,
+        num_seqs=num_seqs,
+        num_tokens=num_tokens,
+    )
+
+    qk_calls = []
+    v_calls = []
+    compiled = [
+        lambda *args: qk_calls.append(args),
+        lambda *args: v_calls.append(args),
+    ]
+    compile_iter = iter(compiled)
+    monkeypatch.setattr(
+        fused, "b12x_compile", lambda *args, **kwargs: next(compile_iter)
+    )
+    monkeypatch.setattr(fused, "_fake_pointer", lambda dtype: None)
+    monkeypatch.setattr(fused, "_pointer", lambda tensor, dtype: tensor.data_ptr())
+    monkeypatch.setattr(fused, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(fused, "get_sm_version", lambda _ordinal: 120)
+    monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def _forbid_empty(*args, **kwargs):
+        raise AssertionError(
+            "prepare must not allocate a fallback q_norm_scratch tensor"
+        )
+
+    monkeypatch.setattr(torch, "empty", _forbid_empty)
+    prepared = fused.prepare_kda_fused_verify(
+        binding,
+        conv,
+        retain_examples=False,
+        decay_mode="scalar_gdn",
+        round_normalized=True,
+    )
+    monkeypatch.undo()
+    assert not hasattr(prepared, "_q_norm_scratch")
+
+    with pytest.raises(ValueError, match="q_norm_scratch"):
+        prepared.run_dynamic(binding, conv, scale=128**-0.5, eps=1e-6)
+    assert not qk_calls and not v_calls
+
+    q_norm = torch.empty((seqs, kh, window, 128), dtype=torch.float32)
+    binding.q_norm_scratch = q_norm
+    monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
+    monkeypatch.setattr(fused, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(fused, "_pointer", lambda tensor, dtype: tensor.data_ptr())
+    prepared.run_dynamic(binding, conv, scale=128**-0.5, eps=1e-6)
+    assert len(qk_calls) == 1 and len(v_calls) == 1
+    assert qk_calls[0][9] == q_norm.data_ptr()
+    assert v_calls[0][19] == q_norm.data_ptr()
+
+    compile_iter = iter(
+        [lambda *args: qk_calls.append(args), lambda *args: v_calls.append(args)]
+    )
+    monkeypatch.setattr(
+        fused, "b12x_compile", lambda *args, **kwargs: next(compile_iter)
+    )
+    monkeypatch.setattr(fused, "_fake_pointer", lambda dtype: None)
+    monkeypatch.setattr(fused, "get_sm_version", lambda _ordinal: 120)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    binding.q_norm_scratch = None
+    with pytest.raises(ValueError, match="q_norm_scratch"):
+        fused.prepare_kda_fused_verify(
+            binding,
+            conv,
+            retain_examples=True,
+            decay_mode="scalar_gdn",
+            round_normalized=True,
         )

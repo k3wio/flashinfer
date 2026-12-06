@@ -341,9 +341,9 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             caps, config=config
         ).scratch_specs()
         # Fused dense retains alpha-one; only its state may allocate that scalar.
-        from b12x._lib.dense_gemm.buffers import _ALPHA_ONE_CACHE
+        from b12x._lib.dense_gemm.buffers import alpha_one_resident
 
-        alpha = _ALPHA_ONE_CACHE.get(("cuda", device.ordinal))
+        alpha = alpha_one_resident(torch.device("cuda", device.ordinal))
         resident = 0 if alpha is None else alpha.numel() * alpha.element_size()
         persistent = (
             PersistentMemory(("dense.alpha_one", device.ordinal), 4, resident),

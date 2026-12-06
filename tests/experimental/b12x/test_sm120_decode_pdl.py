@@ -230,7 +230,10 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
     from b12x.gemm.bf16_gemv._preparation import compile_gemv
     from b12x.gemm.blockscaled._preparation import compile_packed
     from b12x.gemm.hyperconnection_gate._preparation import compile_gate
-    from b12x.moe.fused_moe._preparation import compile_fused_moe
+    from b12x.moe.fused_moe._preparation import (
+        compile_dynamic_route_plan,
+        compile_fused_moe,
+    )
 
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
     for var in (
@@ -301,13 +304,6 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             "B12X_MLA_MERGE_PDL",
             True,
         ),
-        (
-            "fused_moe",
-            compile_fused_moe,
-            ({"q": 1}, {"c": 1}, {"w": 1}, (1, 1), 0),
-            "B12X_W4A8_COMPACT_PDL",
-            False,
-        ),
     ]
 
     for label, factory, args, env_var, multi_key in cases:
@@ -366,6 +362,72 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
                     assert entry_global_on is entry_on
                     assert len(calls) == 2
 
+    # compile_fused_moe combines opt-in B12X_W4A8_COMPACT_PDL (default=False)
+    # with default-ON SM120 consumer PDL (default=True).
+    moe_calls: list[object] = []
+    moe_args = ({"q": 1}, {"c": 1}, {"w": 1}, (1, 1), 0)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            compile_fused_moe,
+            "_function",
+            lambda *_a: (moe_calls.append(object()) or moe_calls[-1]),
+        )
+        with PreparationProgramCache().activate():
+            entry_default = compile_fused_moe(*moe_args)
+            assert compile_fused_moe(*moe_args) is entry_default
+            mp.setenv("B12X_W4A8_COMPACT_PDL", "0")
+            assert compile_fused_moe(*moe_args) is entry_default
+            assert len(moe_calls) == 1
+
+            mp.setenv("B12X_W4A8_COMPACT_PDL", "1")
+            entry_compact_on = compile_fused_moe(*moe_args)
+            assert entry_compact_on is not entry_default
+            assert compile_fused_moe(*moe_args) is entry_compact_on
+            assert len(moe_calls) == 2
+
+            mp.delenv("B12X_W4A8_COMPACT_PDL", raising=False)
+            mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+            entry_global_off = compile_fused_moe(*moe_args)
+            assert entry_global_off is not entry_default
+            assert entry_global_off is not entry_compact_on
+            assert compile_fused_moe(*moe_args) is entry_global_off
+            assert len(moe_calls) == 3
+
+            mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+            assert compile_fused_moe(*moe_args) is entry_compact_on
+            mp.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+            assert compile_fused_moe(*moe_args) is entry_default
+            assert len(moe_calls) == 3
+
+    # compile_dynamic_route_plan uses default-ON SM120 consumer PDL.
+    route_calls: list[object] = []
+    route_args = (
+        {"num_experts": 64, "tile_m": 16, "ids_dtype": "int32", "use_pdl": True},
+        0,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            compile_dynamic_route_plan,
+            "_function",
+            lambda *_a: (route_calls.append(object()) or route_calls[-1]),
+        )
+        with PreparationProgramCache().activate():
+            entry_default = compile_dynamic_route_plan(*route_args)
+            assert compile_dynamic_route_plan(*route_args) is entry_default
+            mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+            assert compile_dynamic_route_plan(*route_args) is entry_default
+            assert len(route_calls) == 1
+
+            mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+            entry_off = compile_dynamic_route_plan(*route_args)
+            assert entry_off is not entry_default
+            assert compile_dynamic_route_plan(*route_args) is entry_off
+            assert len(route_calls) == 2
+
+            mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+            assert compile_dynamic_route_plan(*route_args) is entry_default
+            assert len(route_calls) == 2
+
 
 def test_pdl_ast_contract_all_decode_kernels() -> None:
     """Every consumer-PDL decode kernel file must wire use_pdl= and place wait before loops."""
@@ -379,6 +441,7 @@ def test_pdl_ast_contract_all_decode_kernels() -> None:
         b12x_root / "gemm" / "bf16_gemv" / "_kernel.py",
         b12x_root / "attention" / "_shared" / "mla" / "kernel.py",
         b12x_root / "attention" / "_shared" / "mla" / "merge.py",
+        b12x_root / "moe" / "_shared" / "kernels" / "dynamic" / "kernel.py",
         b12x_root / "moe" / "_shared" / "kernels" / "w4a8_compact_projection.py",
     ]
     for path in targets:
