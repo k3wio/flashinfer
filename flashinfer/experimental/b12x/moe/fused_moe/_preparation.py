@@ -1415,6 +1415,7 @@ def _compact_launches(
         and plan.quant_mode == "w4a8_mx"
         and caps.weight_plan.source_format == "fp4_e8m0_k32"
         and plan.n % 128 == 64
+        and plan.activation == "silu"
     ):
         return None
     from b12x._lib.quant.mxfp8_rows import (

@@ -2264,6 +2264,7 @@ def _materialize_tuning(query, device, choice):
         config.backend == "micro"
         and effective_query.quant_mode == "w4a8_mx"
         and query.intermediate_size % 128 == 64
+        and query.activation == "silu"
         and query.io_dtype != "bfloat16"
     ):
         raise ValueError("compact W4A8 micro requires BF16 activations")

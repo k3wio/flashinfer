@@ -436,6 +436,69 @@ def test_tiny_decode_micro_dynamic_cache_keys_and_policy():
         activation=CLAMPED_RELU2,
         relu2_clamp_scale=16.0,
     )
+    for num_experts in (256, _NEMOCHONK_E):
+        for num_tokens in (5, 6, 7, 8):
+            assert _impl._tiny_decode_supports(
+                num_tokens=num_tokens,
+                k=_NEMOCHONK_K,
+                n=2048,
+                activation=CLAMPED_RELU2,
+                relu2_clamp_scale=16.0,
+                num_experts=num_experts,
+            )
+    assert not _impl._tiny_decode_supports(
+        num_tokens=9,
+        k=_NEMOCHONK_K,
+        n=2048,
+        activation=CLAMPED_RELU2,
+        relu2_clamp_scale=16.0,
+        num_experts=_NEMOCHONK_E,
+    )
+    for num_experts in (64, 128, 255):
+        assert not _impl._tiny_decode_supports(
+            num_tokens=5,
+            k=_NEMOCHONK_K,
+            n=2048,
+            activation=CLAMPED_RELU2,
+            relu2_clamp_scale=16.0,
+            num_experts=num_experts,
+        )
+    assert not _impl._tiny_decode_supports(
+        num_tokens=5,
+        k=512,
+        n=2048,
+        activation="silu",
+        num_experts=_NEMOCHONK_E,
+    )
+    assert _impl._w4a8_mx_micro_supported(
+        num_tokens=8,
+        k=_NEMOCHONK_K,
+        n=2048,
+        num_topk=_NEMOCHONK_TOP_K,
+        weight_E=_NEMOCHONK_E,
+        activation=CLAMPED_RELU2,
+        source_format="fp4_e8m0_k32",
+        relu2_clamp_scale=16.0,
+    )
+    assert not _impl._w4a8_mx_micro_supported(
+        num_tokens=8,
+        k=_NEMOCHONK_K,
+        n=2048,
+        num_topk=_NEMOCHONK_TOP_K,
+        weight_E=128,
+        activation=CLAMPED_RELU2,
+        source_format="fp4_e8m0_k32",
+        relu2_clamp_scale=16.0,
+    )
+    assert not _impl._w4a8_mx_micro_supported(
+        num_tokens=5,
+        k=512,
+        n=2048,
+        num_topk=_NEMOCHONK_TOP_K,
+        weight_E=_NEMOCHONK_E,
+        activation="silu",
+        source_format="fp4_e8m0_k32",
+    )
     assert not _impl._tiny_decode_supports(
         num_tokens=1,
         k=_NEMOCHONK_K,
@@ -457,6 +520,23 @@ def test_tiny_decode_micro_dynamic_cache_keys_and_policy():
     assert p1._c["fc1_ktg"] == 3
     assert p1._c["inter_stride"] == _NEMOCHONK_N_TP1
 
+    p1_pdl = MoETinyDecodeKernelBackendPhase1(activation=CLAMPED_RELU2, use_pdl=True)
+    p1_pdl.configure(1, _NEMOCHONK_K, _NEMOCHONK_N_TP1, _NEMOCHONK_TOP_K, _NEMOCHONK_E)
+    assert p1.__cache_key__ != p1_pdl.__cache_key__
+
+    p1_m8 = MoETinyDecodeKernelBackendPhase1(activation=CLAMPED_RELU2)
+    p1_m8.configure(8, _NEMOCHONK_K, 2048, _NEMOCHONK_TOP_K, _NEMOCHONK_E)
+    assert p1_m8._c["rt"] == 8 * _NEMOCHONK_TOP_K
+    assert p1_m8.grid_x == 8 * _NEMOCHONK_TOP_K * (2048 // 256) * 3
+    with pytest.raises(ValueError, match="1 <= m <= 8"):
+        p1_m8.configure(9, _NEMOCHONK_K, 2048, _NEMOCHONK_TOP_K, _NEMOCHONK_E)
+    with pytest.raises(ValueError, match="1 <= m <= 4"):
+        p1_m8.configure(5, _NEMOCHONK_K, 2048, _NEMOCHONK_TOP_K, 128)
+    with pytest.raises(ValueError, match="1 <= m <= 4"):
+        MoETinyDecodeKernelBackendPhase1(activation="silu").configure(
+            5, 512, 2048, _NEMOCHONK_TOP_K, _NEMOCHONK_E
+        )
+
     with pytest.raises(ValueError, match="phase 2 only"):
         MoETinyDecodeKernelBackendPhase2.__bases__[0](
             activation=CLAMPED_RELU2,
@@ -470,9 +550,14 @@ def test_tiny_decode_micro_dynamic_cache_keys_and_policy():
     p2_b = MoETinyDecodeKernelBackendPhase2(
         activation=CLAMPED_RELU2, relu2_clamp_scale=8.0
     )
+    p2_pdl = MoETinyDecodeKernelBackendPhase2(
+        activation=CLAMPED_RELU2, relu2_clamp_scale=16.0, use_pdl=True
+    )
     p2_a.configure(1, _NEMOCHONK_K, 1024, _NEMOCHONK_TOP_K, _NEMOCHONK_E)
     p2_b.configure(1, _NEMOCHONK_K, 1024, _NEMOCHONK_TOP_K, _NEMOCHONK_E)
+    p2_pdl.configure(1, _NEMOCHONK_K, 1024, _NEMOCHONK_TOP_K, _NEMOCHONK_E)
     assert p2_a.__cache_key__ != p2_b.__cache_key__
+    assert p2_a.__cache_key__ != p2_pdl.__cache_key__
 
     m_a = MoEMicroKernelClampedRelu2(
         16,
@@ -983,9 +1068,156 @@ def test_gpu_real_nemochonk_layer5_checkpoint_parity(tp_size: int):
             )
 
 
+def test_gpu_tiny_decode_sparse_clamped_relu2_m5_to_m8_parity():
+    """Verify M=5..8 tiny_decode parity on E=512 clamped_relu2 and dynamic fallback on E=64."""
+    device = require_b12x()
+    e, k, n, top_k = _NEMOCHONK_E, _NEMOCHONK_K, 2048, _NEMOCHONK_TOP_K
+    torch.manual_seed(508)
+    w1_fp4 = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8, device=device)
+    w1_sf = torch.randint(115, 123, (e, n, k // 32), dtype=torch.uint8, device=device)
+    w2_fp4 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8, device=device)
+    w2_sf = torch.randint(115, 123, (e, k, n // 32), dtype=torch.uint8, device=device)
+    experts = _prepare_w4a8_clamped_relu2_experts(
+        w1_fp4=w1_fp4,
+        w1_sf=w1_sf,
+        w2_fp4=w2_fp4,
+        w2_sf=w2_sf,
+        clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+    )
+
+    for num_tokens in (5, 6, 7, 8):
+        # Large input scale exercises both x <= 0 masking and tanh clamp saturation.
+        x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device=device) * 3.0
+        logits = torch.randn(num_tokens, e, dtype=torch.float32, device=device)
+        vals, topk_ids = torch.topk(logits, top_k, dim=-1)
+        topk_weights = torch.softmax(vals, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
+        topk_ids = topk_ids.to(torch.int32)
+        if num_tokens == 8:
+            topk_ids[2, :3] = -1
+            topk_ids[7, :] = -1
+
+        out, binding = _run_prepared_clamped_relu2(
+            experts=experts,
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+        )
+        assert binding.implementation == "micro"
+        if num_tokens == 8:
+            assert torch.all(out[7] == 0)
+        ref = _mistral_clamped_relu2_reference(
+            x,
+            w1_fp4,
+            w1_sf,
+            w2_fp4,
+            w2_sf,
+            topk_ids,
+            topk_weights,
+            clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+        )
+        metrics = compare_to_reference(out, ref)
+        assert metrics.cos >= 0.9995, f"E={e} N={n} M={num_tokens}: {metrics}"
+
+    # Verify cooperative FC2 staging handles partial 128-K tail tiles (n % 128 != 0)
+    # for both fc2_kt_per_task == 2 (n=192) and fc2_kt_per_task == 1 (n=352).
+    for n_tail in (192, 352):
+        torch.manual_seed(600 + n_tail)
+        w1_t = torch.randint(
+            0, 256, (e, n_tail, k // 2), dtype=torch.uint8, device=device
+        )
+        w1_sf_t = torch.randint(
+            115, 123, (e, n_tail, k // 32), dtype=torch.uint8, device=device
+        )
+        w2_t = torch.randint(
+            0, 256, (e, k, n_tail // 2), dtype=torch.uint8, device=device
+        )
+        w2_sf_t = torch.randint(
+            115, 123, (e, k, n_tail // 32), dtype=torch.uint8, device=device
+        )
+        experts_t = _prepare_w4a8_clamped_relu2_experts(
+            w1_fp4=w1_t,
+            w1_sf=w1_sf_t,
+            w2_fp4=w2_t,
+            w2_sf=w2_sf_t,
+            clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+        )
+        x_t = torch.randn(8, k, dtype=torch.bfloat16, device=device) * 2.5
+        logits_t = torch.randn(8, e, dtype=torch.float32, device=device)
+        vals_t, ids_t = torch.topk(logits_t, top_k, dim=-1)
+        wts_t = torch.softmax(vals_t, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
+        ids_t = ids_t.to(torch.int32)
+        out_t, b_t = _run_prepared_clamped_relu2(
+            experts=experts_t,
+            a=x_t,
+            topk_ids=ids_t,
+            topk_weights=wts_t,
+        )
+        assert b_t.implementation == "micro"
+        ref_t = _mistral_clamped_relu2_reference(
+            x_t,
+            w1_t,
+            w1_sf_t,
+            w2_t,
+            w2_sf_t,
+            ids_t,
+            wts_t,
+            clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+        )
+        metrics_t = compare_to_reference(out_t, ref_t)
+        assert metrics_t.cos >= 0.9995, f"E={e} N={n_tail} M=8: {metrics_t}"
+
+    # Verify smaller expert counts (E < 256) remain on the dynamic backend at M=8,
+    # including n % 128 == 64 (ungated clamped_relu2 must not take compact-N64).
+    e_small = 64
+    for n_small in (1024, 192):
+        torch.manual_seed(700 + n_small)
+        w1_s = torch.randint(
+            0, 256, (e_small, n_small, k // 2), dtype=torch.uint8, device=device
+        )
+        w1_sf_s = torch.randint(
+            115, 123, (e_small, n_small, k // 32), dtype=torch.uint8, device=device
+        )
+        w2_s = torch.randint(
+            0, 256, (e_small, k, n_small // 2), dtype=torch.uint8, device=device
+        )
+        w2_sf_s = torch.randint(
+            115, 123, (e_small, k, n_small // 32), dtype=torch.uint8, device=device
+        )
+        experts_s = _prepare_w4a8_clamped_relu2_experts(
+            w1_fp4=w1_s,
+            w1_sf=w1_sf_s,
+            w2_fp4=w2_s,
+            w2_sf=w2_sf_s,
+            clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+        )
+        x_s = torch.randn(8, k, dtype=torch.bfloat16, device=device)
+        logits_s = torch.randn(8, e_small, dtype=torch.float32, device=device)
+        vals_s, ids_s = torch.topk(logits_s, top_k, dim=-1)
+        wts_s = torch.softmax(vals_s, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
+        ids_s = ids_s.to(torch.int32)
+        out_s, b_s = _run_prepared_clamped_relu2(
+            experts=experts_s,
+            a=x_s,
+            topk_ids=ids_s,
+            topk_weights=wts_s,
+        )
+        assert b_s.implementation == "dynamic"
+        ref_s = _mistral_clamped_relu2_reference(
+            x_s,
+            w1_s,
+            w1_sf_s,
+            w2_s,
+            w2_sf_s,
+            ids_s,
+            wts_s,
+            clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+        )
+        assert compare_to_reference(out_s, ref_s).cos >= 0.9985
+
+
 @pytest.mark.parametrize(
     ("num_tokens", "deterministic"),
-    [(1, False), (16, False), (16, True)],
+    [(1, False), (8, False), (16, False), (16, True)],
 )
 def test_gpu_cuda_graph_capture_and_replay_zero_alloc(
     num_tokens: int, deterministic: bool
@@ -1060,7 +1292,7 @@ def test_gpu_cuda_graph_capture_and_replay_zero_alloc(
             input_scales_static=True,
         )
         expected_impl = (
-            "micro" if (num_tokens <= 4 and not deterministic) else "dynamic"
+            "micro" if (num_tokens <= 8 and not deterministic) else "dynamic"
         )
         assert binding.implementation == expected_impl
 
