@@ -73,6 +73,8 @@ _PREFILL_Q_HEADS_BATCH = (
 )
 _PREFILL_Q_STAGE_BYTES = _PREFILL_Q_STAGE_ROWS * _PREFILL_Q_STAGE_COLS
 _PREFILL_WEIGHT_BYTES = _PREFILL_BLOCK_Q * _PREFILL_WEIGHT_COLS * 4  # 8KB
+_PREFILL_COMPACT_MAX_HEADS = 4
+_PREFILL_COMPACT_Q_STAGE_SLOTS = 3
 
 _PREFILL512_BLOCK_Q = _PREFILL_BLOCK_Q
 _PREFILL512_BLOCK_K = 512
@@ -406,10 +408,53 @@ def get_dsa_contiguous_shared_storage_cls():
     return cute.struct(SharedStorage)
 
 
-@lru_cache(maxsize=1)
-def get_dsa_contiguous_prefill_shared_storage_cls():
+@lru_cache(maxsize=4)
+def get_dsa_contiguous_prefill_shared_storage_cls(compact_4head: bool = False):
     class SharedStorage:
         pass
+
+    if compact_4head:
+        # Place 1024B-aligned arrays first so zero padding precedes k_perm, and
+        # stage three Q-head slots (12 KiB) while reading weights directly from
+        # global/L1. Total struct size is 47,104 B (46 KiB <= 48 KiB default
+        # static SMEM limit), enabling 2 CTAs/SM residency on SM120.
+        SharedStorage.__annotations__ = {
+            "k_perm": cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint8, _PREFILL_BLOCK_K * _INDEX_HEAD_DIM],
+                1024,
+            ],
+            "q_bytes_smem": cute.struct.Align[
+                cute.struct.MemRange[
+                    cutlass.Uint8,
+                    _PREFILL_Q_STAGE_ROWS
+                    * _PREFILL_Q_STAGE_COLS
+                    * _PREFILL_COMPACT_Q_STAGE_SLOTS,
+                ],
+                1024,
+            ],
+            "scales": cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float32, _PREFILL_BLOCK_K],
+                16,
+            ],
+            "k_start": cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int32, _PREFILL_BLOCK_Q],
+                16,
+            ],
+            "k_end": cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int32, _PREFILL_BLOCK_Q],
+                16,
+            ],
+            "mbar_ptr_k": cute.struct.MemRange[cutlass.Int64, 1],
+            "tile_live": cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int32, 1],
+                16,
+            ],
+            "block_partial": cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float32, 1],
+                16,
+            ],
+        }
+        return cute.struct(SharedStorage)
 
     SharedStorage.__annotations__ = {
         "mbar_ptr_k": cute.struct.MemRange[cutlass.Int64, 1],
@@ -1530,10 +1575,16 @@ class DSAContiguousLogitsPrefillKernel:
         tiled_output: bool = False,
         score_mode: int = IndexerScoreMode.DSA_RELU_SUM,
         block_score_output: bool = False,
+        compact_4head: bool = False,
     ):
+        if compact_4head and block_score_output:
+            raise ValueError(
+                "compact_4head prefill specialization does not support block_score_output"
+            )
         self._tiled_output = tiled_output
         self._score_mode = int(score_mode)
         self._block_score_output = bool(block_score_output)
+        self._compact_4head = bool(compact_4head)
 
     @cute.jit
     def __call__(
@@ -1629,11 +1680,14 @@ class DSAContiguousLogitsPrefillKernel:
         k_total_rows = Int32(valid_k_rows)
         TILED_OUTPUT = cutlass.const_expr(self._tiled_output)
         BLOCK_SCORE_OUTPUT = cutlass.const_expr(self._block_score_output)
+        COMPACT_4HEAD = cutlass.const_expr(self._compact_4head)
         num_heads = Int32(q_u32.shape[1])
 
         smem = cutlass.utils.SmemAllocator()
 
-        SharedStorage = get_dsa_contiguous_prefill_shared_storage_cls()
+        SharedStorage = get_dsa_contiguous_prefill_shared_storage_cls(
+            compact_4head=self._compact_4head,
+        )
         storage = smem.allocate(SharedStorage)
         mbar_ptr_k = storage.mbar_ptr_k.data_ptr()
         k_perm_base_addr = shared_ptr_to_u32(storage.k_perm.data_ptr())
@@ -1663,176 +1717,171 @@ class DSAContiguousLogitsPrefillKernel:
             cute.make_layout((_PREFILL_BLOCK_Q,), stride=(1,))
         )
         s_tile_live = storage.tile_live.get_tensor(cute.make_layout((1,), stride=(1,)))
-        s_block_partial = storage.block_partial.get_tensor(
-            cute.make_layout(
-                (_PREFILL_WARPS_K, _PREFILL_BLOCK_Q),
-                stride=(_PREFILL_BLOCK_Q, 1),
+        s_block_partial = (
+            storage.block_partial.get_tensor(
+                cute.make_layout(
+                    (_PREFILL_WARPS_K, _PREFILL_BLOCK_Q),
+                    stride=(_PREFILL_BLOCK_Q, 1),
+                )
             )
+            if cutlass.const_expr(BLOCK_SCORE_OUTPUT)
+            else None
         )
 
-        if tx == 0:
-            cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
-        cute.arch.mbarrier_init_fence()
-        row_linear = tx
-        while row_linear < Int32(_PREFILL_BLOCK_Q):
-            q_row = q_tile_base + row_linear
-            s_k_start[row_linear] = (
-                Int32(k_start[q_row]) if q_row < valid_q_rows else Int32(0)
-            )
-            s_k_end[row_linear] = (
-                Int32(k_end[q_row]) if q_row < valid_q_rows else Int32(0)
-            )
-            row_linear += Int32(_PREFILL_THREADS_PER_CTA)
-        cute.arch.sync_threads()
-
-        # Single ballot liveness check (32 Q-rows, same as decode)
-        if warp_idx == Int32(0):
+        if cutlass.const_expr(COMPACT_4HEAD and TILED_OUTPUT):
             tile_k_end = k_tile_base + Int32(_PREFILL_BLOCK_K)
             if tile_k_end > k_total_rows:
                 tile_k_end = k_total_rows
-            row_start = Int32(s_k_start[tx])
-            row_end = Int32(s_k_end[tx])
-            row_live = (
-                (row_end > k_tile_base)
-                & (row_start < tile_k_end)
+            q_row_lane = q_tile_base + lane
+            row_start_l = (
+                Int32(k_start[q_row_lane]) if q_row_lane < valid_q_rows else Int32(0)
+            )
+            row_end_l = (
+                Int32(k_end[q_row_lane]) if q_row_lane < valid_q_rows else Int32(0)
+            )
+            row_live_l = (
+                (row_end_l > k_tile_base)
+                & (row_start_l < tile_k_end)
                 & (k_tile_base < tile_k_end)
             )
-            ballot = cute.arch.vote_ballot_sync(Boolean(row_live))
-            if tx == Int32(0):
-                s_tile_live[Int32(0)] = ballot
-        cute.arch.sync_threads()
-
-        if s_tile_live[Int32(0)] != Int32(0):
-            # q_bytes_smem now batches _PREFILL_Q_HEADS_BATCH Q heads (32KB for 8),
-            # w_smem sits after all Q buffers.
-            q_smem_base = k_perm_base_addr + Int32(_PREFILL_BLOCK_K * _INDEX_HEAD_DIM)
-            w_smem_base = q_smem_base + Int32(
-                _PREFILL_Q_STAGE_BYTES * _PREFILL_Q_HEADS_BATCH
-            )
-            # TMA load K-tile (256 rows x 128 bytes = 32 KB)
-            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
-            if warp_idx == Int32(0):
-                cpasync.prefetch_descriptor(tma_atom_k)
-            if warp_idx == Int32(0):
-                _issue_contiguous_k_tma_copy(
-                    load_k_tma,
-                    producer_state,
-                    mbar_ptr_k,
-                    Int32(_PREFILL_BLOCK_K * _INDEX_HEAD_DIM),
-                    k_tile_idx,
+            tile_live_mask = cute.arch.vote_ballot_sync(Boolean(row_live_l))
+            if tile_live_mask != Int32(0):
+                if tx == 0:
+                    cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+                cute.arch.mbarrier_init_fence()
+                cute.arch.sync_threads()
+        else:
+            if tx == 0:
+                cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+            cute.arch.mbarrier_init_fence()
+            row_linear = tx
+            while row_linear < Int32(_PREFILL_BLOCK_Q):
+                q_row = q_tile_base + row_linear
+                s_k_start[row_linear] = (
+                    Int32(k_start[q_row]) if q_row < valid_q_rows else Int32(0)
                 )
-            cute.arch.mbarrier_wait(
-                mbar_ptr_k + consumer_state.index,
-                phase=consumer_state.phase,
-            )
-
-            # Overlap: issue weight loads before TMA sync (no K dependency)
-            w_linear = tx * Int32(4)
-            while w_linear < Int32(_PREFILL_BLOCK_Q * _MAX_Q_HEADS):
-                w_q_local = w_linear // num_heads
-                w_head = w_linear % num_heads
-                w_q_row = q_tile_base + w_q_local
-                w0 = (
-                    Float32(weights[w_q_row, w_head])
-                    if (w_q_row < valid_q_rows and w_head < num_heads)
-                    else Float32(0.0)
+                s_k_end[row_linear] = (
+                    Int32(k_end[q_row]) if q_row < valid_q_rows else Int32(0)
                 )
-                w1 = (
-                    Float32(weights[w_q_row, w_head + Int32(1)])
-                    if (w_q_row < valid_q_rows and w_head + Int32(1) < num_heads)
-                    else Float32(0.0)
-                )
-                w2 = (
-                    Float32(weights[w_q_row, w_head + Int32(2)])
-                    if (w_q_row < valid_q_rows and w_head + Int32(2) < num_heads)
-                    else Float32(0.0)
-                )
-                w3 = (
-                    Float32(weights[w_q_row, w_head + Int32(3)])
-                    if (w_q_row < valid_q_rows and w_head + Int32(3) < num_heads)
-                    else Float32(0.0)
-                )
-                st_shared_v4_f32(
-                    w_smem_base + w_linear * Int32(4),
-                    w0,
-                    w1,
-                    w2,
-                    w3,
-                )
-                w_linear += Int32(_PREFILL_THREADS_PER_CTA * 4)
+                row_linear += Int32(_PREFILL_THREADS_PER_CTA)
             cute.arch.sync_threads()
 
-            # Load scales (256 values) after TMA arrival
-            scale_linear = tx
-            while scale_linear < Int32(_PREFILL_BLOCK_K):
-                s_scales[scale_linear] = Float32(k_scales[k_tile_base + scale_linear])
-                scale_linear += Int32(_PREFILL_THREADS_PER_CTA)
+            # Single ballot liveness check (32 Q-rows, same as decode)
+            if warp_idx == Int32(0):
+                tile_k_end = k_tile_base + Int32(_PREFILL_BLOCK_K)
+                if tile_k_end > k_total_rows:
+                    tile_k_end = k_total_rows
+                row_start = Int32(s_k_start[tx])
+                row_end = Int32(s_k_end[tx])
+                row_live = (
+                    (row_end > k_tile_base)
+                    & (row_start < tile_k_end)
+                    & (k_tile_base < tile_k_end)
+                )
+                ballot = cute.arch.vote_ballot_sync(Boolean(row_live))
+                if tx == Int32(0):
+                    s_tile_live[Int32(0)] = ballot
             cute.arch.sync_threads()
+            tile_live_mask = s_tile_live[Int32(0)]
 
-            # Accumulator
-            acc_layout = cute.make_layout(
-                (1, _PREFILL_NUM_MMA_KV, 8), stride=(16, 8, 1)
-            )
-            acc_frag = cute.make_rmem_tensor(acc_layout, Float32)
-            for mma_kv in cutlass.range_constexpr(_PREFILL_NUM_MMA_KV):
-                for reg_id in cutlass.range_constexpr(8):
-                    acc_frag[Int32(0), mma_kv, reg_id] = Float32(0.0)
+        if tile_live_mask != Int32(0):
+            if cutlass.const_expr(COMPACT_4HEAD):
+                q_smem_base = shared_ptr_to_u32(storage.q_bytes_smem.data_ptr())
+                producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+                consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+                if warp_idx == Int32(0):
+                    cpasync.prefetch_descriptor(tma_atom_k)
+                if warp_idx == Int32(0):
+                    _issue_contiguous_k_tma_copy(
+                        load_k_tma,
+                        producer_state,
+                        mbar_ptr_k,
+                        Int32(_PREFILL_BLOCK_K * _INDEX_HEAD_DIM),
+                        k_tile_idx,
+                    )
 
-            # Precompute weight smem offsets (only 2 distinct q_local values per thread).
-            lane_group_pre = lane // Int32(4)
-            q_local_rs0 = warp_q_idx * Int32(16) + lane_group_pre
-            q_local_rs1 = q_local_rs0 + Int32(8)
-            w_off_rs0 = q_local_rs0 * num_heads * Int32(4)
-            w_off_rs1 = q_local_rs1 * num_heads * Int32(4)
+                # Overlap scale loads and initial Q-head async copies with K TMA.
+                scale_linear = tx
+                while scale_linear < Int32(_PREFILL_BLOCK_K):
+                    s_scales[scale_linear] = Float32(
+                        k_scales[k_tile_base + scale_linear]
+                    )
+                    scale_linear += Int32(_PREFILL_THREADS_PER_CTA)
 
-            # Batched Q staging: stage _PREFILL_Q_HEADS_BATCH heads into smem at once,
-            # then compute QK for all of them before moving to the next batch.
-            threads_per_row = Int32(8)
-            row_local = tx // threads_per_row
-            col_group = tx % threads_per_row
-            u32_col_base = col_group * Int32(4)
-            q_row = q_tile_base + row_local
-            in_bounds_pred = (
-                Int32(1)
-                if (row_local < Int32(_PREFILL_Q_STAGE_ROWS) and q_row < valid_q_rows)
-                else Int32(0)
-            )
-            q_smem_stride = Int32(_PREFILL_Q_STAGE_BYTES)
-            q_rs = Int32(_PREFILL_Q_STAGE_COLS // 16)
-            thread_offset = _permuted_offset_128b(row_local, col_group, q_rs) * Int32(
-                16
-            )
-            q_row_for_async = (
-                q_row if row_local < Int32(_PREFILL_Q_STAGE_ROWS) else Int32(0)
-            )
+                acc_layout = cute.make_layout(
+                    (1, _PREFILL_NUM_MMA_KV, 8), stride=(16, 8, 1)
+                )
+                acc_frag = cute.make_rmem_tensor(acc_layout, Float32)
+                for mma_kv in cutlass.range_constexpr(_PREFILL_NUM_MMA_KV):
+                    for reg_id in cutlass.range_constexpr(8):
+                        acc_frag[Int32(0), mma_kv, reg_id] = Float32(0.0)
 
-            batch_base_head = Int32(0)
-            while batch_base_head < num_heads:
-                # Stage batch of heads into contiguous smem regions.
-                for block_offset in cutlass.range_constexpr(_PREFILL_Q_HEADS_BATCH):
-                    head_in_batch = Int32(block_offset)
-                    global_head = batch_base_head + head_in_batch
-                    if global_head < num_heads:
+                threads_per_row = Int32(8)
+                row_local = tx // threads_per_row
+                col_group = tx % threads_per_row
+                u32_col_base = col_group * Int32(4)
+                q_row = q_tile_base + row_local
+                in_bounds_pred = (
+                    Int32(1)
+                    if (
+                        row_local < Int32(_PREFILL_Q_STAGE_ROWS)
+                        and q_row < valid_q_rows
+                    )
+                    else Int32(0)
+                )
+                q_smem_stride = Int32(_PREFILL_Q_STAGE_BYTES)
+                q_rs = Int32(_PREFILL_Q_STAGE_COLS // 16)
+                thread_offset = _permuted_offset_128b(
+                    row_local, col_group, q_rs
+                ) * Int32(16)
+                q_row_for_async = (
+                    q_row if row_local < Int32(_PREFILL_Q_STAGE_ROWS) else Int32(0)
+                )
+
+                for slot_idx in cutlass.range_constexpr(_PREFILL_COMPACT_Q_STAGE_SLOTS):
+                    if Int32(slot_idx) < num_heads:
                         gmem_u32_offset = (
-                            q_row_for_async * num_heads + global_head
+                            q_row_for_async * num_heads + Int32(slot_idx)
                         ) * Int32(_INDEX_HEAD_DIM // 4) + u32_col_base
                         cp_async_128b_pred(
-                            q_smem_base + head_in_batch * q_smem_stride + thread_offset,
+                            q_smem_base
+                            + Int32(slot_idx) * q_smem_stride
+                            + thread_offset,
                             get_ptr_as_int64(q_u32, gmem_u32_offset),
                             in_bounds_pred,
                         )
                 cute.arch.cp_async_commit_group()
+
+                cute.arch.mbarrier_wait(
+                    mbar_ptr_k + consumer_state.index,
+                    phase=consumer_state.phase,
+                )
                 cute.arch.cp_async_wait_group(0)
                 cute.arch.sync_threads()
 
-                # Compute QK for each head in the batch (reads from stable smem).
-                for block_offset in cutlass.range_constexpr(_PREFILL_Q_HEADS_BATCH):
-                    head_idx = batch_base_head + Int32(block_offset)
+                lane_group_pre = lane // Int32(4)
+                q_local_rs0 = warp_q_idx * Int32(16) + lane_group_pre
+                q_local_rs1 = q_local_rs0 + Int32(8)
+                q_row_rs0 = q_tile_base + q_local_rs0
+                q_row_rs1 = q_tile_base + q_local_rs1
+
+                # Ring-buffer up to 4 heads across 3 Q shared-memory slots:
+                # heads 0..2 overlap with K TMA; head 3 reuses slot 0 while
+                # heads 1..2 execute.
+                for head_static in cutlass.range_constexpr(_PREFILL_COMPACT_MAX_HEADS):
+                    head_idx = Int32(head_static)
                     if head_idx < num_heads:
-                        curr_mma_base = (
-                            q_smem_base + Int32(block_offset) * q_smem_stride
+                        if cutlass.const_expr(
+                            head_static == _PREFILL_COMPACT_Q_STAGE_SLOTS
+                        ):
+                            cute.arch.cp_async_wait_group(0)
+                            cute.arch.sync_threads()
+                        slot_idx = (
+                            0
+                            if head_static == _PREFILL_COMPACT_Q_STAGE_SLOTS
+                            else head_static
                         )
+                        curr_mma_base = q_smem_base + Int32(slot_idx) * q_smem_stride
 
                         score_frag = cute.make_rmem_tensor(acc_layout, Float32)
                         for mma_kv in cutlass.range_constexpr(_PREFILL_NUM_MMA_KV):
@@ -1851,122 +1900,342 @@ class DSAContiguousLogitsPrefillKernel:
                             Int32(_INDEX_HEAD_DIM // 16),
                             Int32(_FP8_ROW_VECS),
                         )
-                        # Accumulate per K-sub-tile (q_local always in [0,31], no bounds check needed)
-                        lane_group = lane // Int32(4)
-                        w_rs0 = ld_shared_f32(
-                            w_smem_base + w_off_rs0 + head_idx * Int32(4)
+                        w_rs0 = (
+                            Float32(weights[q_row_rs0, head_idx])
+                            if q_row_rs0 < valid_q_rows
+                            else Float32(0.0)
                         )
-                        w_rs1 = ld_shared_f32(
-                            w_smem_base + w_off_rs1 + head_idx * Int32(4)
+                        w_rs1 = (
+                            Float32(weights[q_row_rs1, head_idx])
+                            if q_row_rs1 < valid_q_rows
+                            else Float32(0.0)
                         )
-                        if BLOCK_SCORE_OUTPUT:
-                            lane_pair_base = Int32(2) * (lane % Int32(4))
-                            local_max_rs0 = Float32(-Float32.inf)
-                            local_max_rs1 = Float32(-Float32.inf)
+                        for mma_kv in cutlass.range_constexpr(_PREFILL_NUM_MMA_KV):
+                            for reg_id in cutlass.range_constexpr(8):
+                                row_slot = (reg_id % 4) // 2
+                                w_val = w_rs0 if row_slot == Int32(0) else w_rs1
+                                if cutlass.const_expr(
+                                    self._score_mode == IndexerScoreMode.MSA_BILINEAR
+                                ):
+                                    acc_frag[Int32(0), mma_kv, reg_id] = Float32(
+                                        acc_frag[Int32(0), mma_kv, reg_id]
+                                        + score_frag[Int32(0), mma_kv, reg_id] * w_val
+                                    )
+                                else:
+                                    acc_frag[Int32(0), mma_kv, reg_id] = Float32(
+                                        acc_frag[Int32(0), mma_kv, reg_id]
+                                        + attention_ops.fmax(
+                                            score_frag[Int32(0), mma_kv, reg_id],
+                                            Float32(0.0),
+                                        )
+                                        * w_val
+                                    )
+                        if cutlass.const_expr(head_static == 0):
+                            if Int32(_PREFILL_COMPACT_Q_STAGE_SLOTS) < num_heads:
+                                cute.arch.sync_threads()
+                                gmem_u32_offset = (
+                                    q_row_for_async * num_heads
+                                    + Int32(_PREFILL_COMPACT_Q_STAGE_SLOTS)
+                                ) * Int32(_INDEX_HEAD_DIM // 4) + u32_col_base
+                                cp_async_128b_pred(
+                                    q_smem_base + thread_offset,
+                                    get_ptr_as_int64(q_u32, gmem_u32_offset),
+                                    in_bounds_pred,
+                                )
+                                cute.arch.cp_async_commit_group()
+            else:
+                # q_bytes_smem now batches _PREFILL_Q_HEADS_BATCH Q heads (32KB for 8),
+                # w_smem sits after all Q buffers.
+                q_smem_base = k_perm_base_addr + Int32(
+                    _PREFILL_BLOCK_K * _INDEX_HEAD_DIM
+                )
+                w_smem_base = q_smem_base + Int32(
+                    _PREFILL_Q_STAGE_BYTES * _PREFILL_Q_HEADS_BATCH
+                )
+                # TMA load K-tile (256 rows x 128 bytes = 32 KB)
+                producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+                consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+                if warp_idx == Int32(0):
+                    cpasync.prefetch_descriptor(tma_atom_k)
+                if warp_idx == Int32(0):
+                    _issue_contiguous_k_tma_copy(
+                        load_k_tma,
+                        producer_state,
+                        mbar_ptr_k,
+                        Int32(_PREFILL_BLOCK_K * _INDEX_HEAD_DIM),
+                        k_tile_idx,
+                    )
+                cute.arch.mbarrier_wait(
+                    mbar_ptr_k + consumer_state.index,
+                    phase=consumer_state.phase,
+                )
+
+                # Overlap: issue weight loads before TMA sync (no K dependency)
+                w_linear = tx * Int32(4)
+                while w_linear < Int32(_PREFILL_BLOCK_Q * _MAX_Q_HEADS):
+                    w_q_local = w_linear // num_heads
+                    w_head = w_linear % num_heads
+                    w_q_row = q_tile_base + w_q_local
+                    w0 = (
+                        Float32(weights[w_q_row, w_head])
+                        if (w_q_row < valid_q_rows and w_head < num_heads)
+                        else Float32(0.0)
+                    )
+                    w1 = (
+                        Float32(weights[w_q_row, w_head + Int32(1)])
+                        if (w_q_row < valid_q_rows and w_head + Int32(1) < num_heads)
+                        else Float32(0.0)
+                    )
+                    w2 = (
+                        Float32(weights[w_q_row, w_head + Int32(2)])
+                        if (w_q_row < valid_q_rows and w_head + Int32(2) < num_heads)
+                        else Float32(0.0)
+                    )
+                    w3 = (
+                        Float32(weights[w_q_row, w_head + Int32(3)])
+                        if (w_q_row < valid_q_rows and w_head + Int32(3) < num_heads)
+                        else Float32(0.0)
+                    )
+                    st_shared_v4_f32(
+                        w_smem_base + w_linear * Int32(4),
+                        w0,
+                        w1,
+                        w2,
+                        w3,
+                    )
+                    w_linear += Int32(_PREFILL_THREADS_PER_CTA * 4)
+                cute.arch.sync_threads()
+
+                # Load scales (256 values) after TMA arrival
+                scale_linear = tx
+                while scale_linear < Int32(_PREFILL_BLOCK_K):
+                    s_scales[scale_linear] = Float32(
+                        k_scales[k_tile_base + scale_linear]
+                    )
+                    scale_linear += Int32(_PREFILL_THREADS_PER_CTA)
+                cute.arch.sync_threads()
+
+                # Accumulator
+                acc_layout = cute.make_layout(
+                    (1, _PREFILL_NUM_MMA_KV, 8), stride=(16, 8, 1)
+                )
+                acc_frag = cute.make_rmem_tensor(acc_layout, Float32)
+                for mma_kv in cutlass.range_constexpr(_PREFILL_NUM_MMA_KV):
+                    for reg_id in cutlass.range_constexpr(8):
+                        acc_frag[Int32(0), mma_kv, reg_id] = Float32(0.0)
+
+                # Precompute weight smem offsets (only 2 distinct q_local values per thread).
+                lane_group_pre = lane // Int32(4)
+                q_local_rs0 = warp_q_idx * Int32(16) + lane_group_pre
+                q_local_rs1 = q_local_rs0 + Int32(8)
+                w_off_rs0 = q_local_rs0 * num_heads * Int32(4)
+                w_off_rs1 = q_local_rs1 * num_heads * Int32(4)
+
+                # Batched Q staging: stage _PREFILL_Q_HEADS_BATCH heads into smem at once,
+                # then compute QK for all of them before moving to the next batch.
+                threads_per_row = Int32(8)
+                row_local = tx // threads_per_row
+                col_group = tx % threads_per_row
+                u32_col_base = col_group * Int32(4)
+                q_row = q_tile_base + row_local
+                in_bounds_pred = (
+                    Int32(1)
+                    if (
+                        row_local < Int32(_PREFILL_Q_STAGE_ROWS)
+                        and q_row < valid_q_rows
+                    )
+                    else Int32(0)
+                )
+                q_smem_stride = Int32(_PREFILL_Q_STAGE_BYTES)
+                q_rs = Int32(_PREFILL_Q_STAGE_COLS // 16)
+                thread_offset = _permuted_offset_128b(
+                    row_local, col_group, q_rs
+                ) * Int32(16)
+                q_row_for_async = (
+                    q_row if row_local < Int32(_PREFILL_Q_STAGE_ROWS) else Int32(0)
+                )
+
+                batch_base_head = Int32(0)
+                while batch_base_head < num_heads:
+                    # Stage batch of heads into contiguous smem regions.
+                    for block_offset in cutlass.range_constexpr(_PREFILL_Q_HEADS_BATCH):
+                        head_in_batch = Int32(block_offset)
+                        global_head = batch_base_head + head_in_batch
+                        if global_head < num_heads:
+                            gmem_u32_offset = (
+                                q_row_for_async * num_heads + global_head
+                            ) * Int32(_INDEX_HEAD_DIM // 4) + u32_col_base
+                            cp_async_128b_pred(
+                                q_smem_base
+                                + head_in_batch * q_smem_stride
+                                + thread_offset,
+                                get_ptr_as_int64(q_u32, gmem_u32_offset),
+                                in_bounds_pred,
+                            )
+                    cute.arch.cp_async_commit_group()
+                    cute.arch.cp_async_wait_group(0)
+                    cute.arch.sync_threads()
+
+                    # Compute QK for each head in the batch (reads from stable smem).
+                    for block_offset in cutlass.range_constexpr(_PREFILL_Q_HEADS_BATCH):
+                        head_idx = batch_base_head + Int32(block_offset)
+                        if head_idx < num_heads:
+                            curr_mma_base = (
+                                q_smem_base + Int32(block_offset) * q_smem_stride
+                            )
+
+                            score_frag = cute.make_rmem_tensor(acc_layout, Float32)
                             for mma_kv in cutlass.range_constexpr(_PREFILL_NUM_MMA_KV):
                                 for reg_id in cutlass.range_constexpr(8):
-                                    row_slot = (reg_id % 4) // 2
-                                    q_local = (
-                                        warp_q_idx * Int32(16)
-                                        + lane_group
-                                        + Int32(8 * row_slot)
-                                    )
-                                    k_local = (
-                                        warp_k_idx * Int32(_PREFILL_NUM_MMA_KV * 16)
-                                        + mma_kv * Int32(16)
-                                        + lane_pair_base
-                                        + Int32(8 * (reg_id // 4))
-                                        + Int32(reg_id % 2)
-                                    )
-                                    q_row = q_tile_base + q_local
-                                    k_row = k_tile_base + k_local
-                                    row_start = Int32(s_k_start[q_local])
-                                    row_end = Int32(s_k_end[q_local])
-                                    if (
-                                        q_row < valid_q_rows
-                                        and k_row < k_total_rows
-                                        and k_row >= row_start
-                                        and k_row < row_end
-                                    ):
-                                        w_val = w_rs0 if row_slot == Int32(0) else w_rs1
-                                        score = Float32(
-                                            score_frag[Int32(0), mma_kv, reg_id]
-                                            * w_val
-                                            * s_scales[k_local]
+                                    score_frag[Int32(0), mma_kv, reg_id] = Float32(0.0)
+                            _prefill_qk_mma_from_smem_q(
+                                score_frag,
+                                curr_mma_base,
+                                k_perm_base_addr,
+                                lane,
+                                warp_q_idx,
+                                warp_k_idx,
+                                Int32(0),
+                                Int32(_PREFILL_NUM_MMA_Q),
+                                Int32(_PREFILL_NUM_MMA_KV),
+                                Int32(_INDEX_HEAD_DIM // 16),
+                                Int32(_FP8_ROW_VECS),
+                            )
+                            # Accumulate per K-sub-tile (q_local always in [0,31], no bounds check needed)
+                            lane_group = lane // Int32(4)
+                            w_rs0 = ld_shared_f32(
+                                w_smem_base + w_off_rs0 + head_idx * Int32(4)
+                            )
+                            w_rs1 = ld_shared_f32(
+                                w_smem_base + w_off_rs1 + head_idx * Int32(4)
+                            )
+                            if cutlass.const_expr(BLOCK_SCORE_OUTPUT):
+                                lane_pair_base = Int32(2) * (lane % Int32(4))
+                                local_max_rs0 = Float32(-Float32.inf)
+                                local_max_rs1 = Float32(-Float32.inf)
+                                for mma_kv in cutlass.range_constexpr(
+                                    _PREFILL_NUM_MMA_KV
+                                ):
+                                    for reg_id in cutlass.range_constexpr(8):
+                                        row_slot = (reg_id % 4) // 2
+                                        q_local = (
+                                            warp_q_idx * Int32(16)
+                                            + lane_group
+                                            + Int32(8 * row_slot)
                                         )
-                                        if row_slot == Int32(0):
-                                            local_max_rs0 = attention_ops.fmax(
-                                                local_max_rs0,
-                                                score,
+                                        k_local = (
+                                            warp_k_idx * Int32(_PREFILL_NUM_MMA_KV * 16)
+                                            + mma_kv * Int32(16)
+                                            + lane_pair_base
+                                            + Int32(8 * (reg_id // 4))
+                                            + Int32(reg_id % 2)
+                                        )
+                                        q_row = q_tile_base + q_local
+                                        k_row = k_tile_base + k_local
+                                        row_start = Int32(s_k_start[q_local])
+                                        row_end = Int32(s_k_end[q_local])
+                                        if (
+                                            q_row < valid_q_rows
+                                            and k_row < k_total_rows
+                                            and k_row >= row_start
+                                            and k_row < row_end
+                                        ):
+                                            w_val = (
+                                                w_rs0 if row_slot == Int32(0) else w_rs1
+                                            )
+                                            score = Float32(
+                                                score_frag[Int32(0), mma_kv, reg_id]
+                                                * w_val
+                                                * s_scales[k_local]
+                                            )
+                                            if row_slot == Int32(0):
+                                                local_max_rs0 = attention_ops.fmax(
+                                                    local_max_rs0,
+                                                    score,
+                                                )
+                                            else:
+                                                local_max_rs1 = attention_ops.fmax(
+                                                    local_max_rs1,
+                                                    score,
+                                                )
+                                local_max_rs0 = _reduce_quad_max(local_max_rs0)
+                                local_max_rs1 = _reduce_quad_max(local_max_rs1)
+                                if lane % Int32(4) == Int32(0):
+                                    s_block_partial[warp_k_idx, q_local_rs0] = (
+                                        local_max_rs0
+                                    )
+                                    s_block_partial[warp_k_idx, q_local_rs1] = (
+                                        local_max_rs1
+                                    )
+                                cute.arch.sync_threads()
+                                if tx < Int32(64):
+                                    q_local_out = tx % Int32(_PREFILL_BLOCK_Q)
+                                    block_local = tx // Int32(_PREFILL_BLOCK_Q)
+                                    block_idx = k_tile_idx * Int32(2) + block_local
+                                    q_row_out = q_tile_base + q_local_out
+                                    v = attention_ops.fmax(
+                                        s_block_partial[
+                                            block_local * Int32(2), q_local_out
+                                        ],
+                                        s_block_partial[
+                                            block_local * Int32(2) + Int32(1),
+                                            q_local_out,
+                                        ],
+                                    )
+                                    if (
+                                        q_row_out < valid_q_rows
+                                        and block_idx < num_blocks_out
+                                    ):
+                                        block_scores[head_idx, q_row_out, block_idx] = v
+                                cute.arch.sync_threads()
+                            else:
+                                for mma_kv in cutlass.range_constexpr(
+                                    _PREFILL_NUM_MMA_KV
+                                ):
+                                    for reg_id in cutlass.range_constexpr(8):
+                                        row_slot = (reg_id % 4) // 2
+                                        q_local = (
+                                            warp_q_idx * Int32(16)
+                                            + lane_group
+                                            + Int32(8 * row_slot)
+                                        )
+                                        w_val = w_rs0 if row_slot == Int32(0) else w_rs1
+                                        if cutlass.const_expr(
+                                            self._score_mode
+                                            == IndexerScoreMode.MSA_BILINEAR
+                                        ):
+                                            acc_frag[Int32(0), mma_kv, reg_id] = (
+                                                Float32(
+                                                    acc_frag[Int32(0), mma_kv, reg_id]
+                                                    + score_frag[
+                                                        Int32(0), mma_kv, reg_id
+                                                    ]
+                                                    * w_val
+                                                )
                                             )
                                         else:
-                                            local_max_rs1 = attention_ops.fmax(
-                                                local_max_rs1,
-                                                score,
+                                            acc_frag[Int32(0), mma_kv, reg_id] = (
+                                                Float32(
+                                                    acc_frag[Int32(0), mma_kv, reg_id]
+                                                    + attention_ops.fmax(
+                                                        score_frag[
+                                                            Int32(0), mma_kv, reg_id
+                                                        ],
+                                                        Float32(0.0),
+                                                    )
+                                                    * w_val
+                                                )
                                             )
-                            local_max_rs0 = _reduce_quad_max(local_max_rs0)
-                            local_max_rs1 = _reduce_quad_max(local_max_rs1)
-                            if lane % Int32(4) == Int32(0):
-                                s_block_partial[warp_k_idx, q_local_rs0] = local_max_rs0
-                                s_block_partial[warp_k_idx, q_local_rs1] = local_max_rs1
-                            cute.arch.sync_threads()
-                            if tx < Int32(64):
-                                q_local_out = tx % Int32(_PREFILL_BLOCK_Q)
-                                block_local = tx // Int32(_PREFILL_BLOCK_Q)
-                                block_idx = k_tile_idx * Int32(2) + block_local
-                                q_row_out = q_tile_base + q_local_out
-                                v = attention_ops.fmax(
-                                    s_block_partial[
-                                        block_local * Int32(2), q_local_out
-                                    ],
-                                    s_block_partial[
-                                        block_local * Int32(2) + Int32(1), q_local_out
-                                    ],
-                                )
-                                if (
-                                    q_row_out < valid_q_rows
-                                    and block_idx < num_blocks_out
-                                ):
-                                    block_scores[head_idx, q_row_out, block_idx] = v
-                            cute.arch.sync_threads()
-                        else:
-                            for mma_kv in cutlass.range_constexpr(_PREFILL_NUM_MMA_KV):
-                                for reg_id in cutlass.range_constexpr(8):
-                                    row_slot = (reg_id % 4) // 2
-                                    q_local = (
-                                        warp_q_idx * Int32(16)
-                                        + lane_group
-                                        + Int32(8 * row_slot)
-                                    )
-                                    w_val = w_rs0 if row_slot == Int32(0) else w_rs1
-                                    if cutlass.const_expr(
-                                        self._score_mode
-                                        == IndexerScoreMode.MSA_BILINEAR
-                                    ):
-                                        acc_frag[Int32(0), mma_kv, reg_id] = Float32(
-                                            acc_frag[Int32(0), mma_kv, reg_id]
-                                            + score_frag[Int32(0), mma_kv, reg_id]
-                                            * w_val
-                                        )
-                                    else:
-                                        acc_frag[Int32(0), mma_kv, reg_id] = Float32(
-                                            acc_frag[Int32(0), mma_kv, reg_id]
-                                            + attention_ops.fmax(
-                                                score_frag[Int32(0), mma_kv, reg_id],
-                                                Float32(0.0),
-                                            )
-                                            * w_val
-                                        )
-                # The next batch reuses the same Q shared-memory slots.
-                cute.arch.sync_threads()
-                batch_base_head += Int32(_PREFILL_Q_HEADS_BATCH)
+                    # The next batch reuses the same Q shared-memory slots.
+                    cute.arch.sync_threads()
+                    batch_base_head += Int32(_PREFILL_Q_HEADS_BATCH)
 
             # Write back — each K-warp covers NUM_MMA_KV * 16 K-rows
             lane_group = lane // Int32(4)
             lane_pair_base = Int32(2) * (lane % Int32(4))
-            if BLOCK_SCORE_OUTPUT:
+            if cutlass.const_expr(BLOCK_SCORE_OUTPUT):
                 pass
-            elif TILED_OUTPUT:
+            elif cutlass.const_expr(TILED_OUTPUT):
                 for mma_kv in cutlass.range_constexpr(_PREFILL_NUM_MMA_KV):
                     for reg_id in cutlass.range_constexpr(8):
                         row_slot = (reg_id % 4) // 2
@@ -2031,35 +2300,36 @@ class DSAContiguousLogitsPrefillKernel:
                             elif write_invalid_logits != Int32(0):
                                 logits_out[q_row, k_row] = Float32(-Float32.inf)
         else:
-            if BLOCK_SCORE_OUTPUT:
-                pass  # dead tile; host -inf prefill covers block scores
-            elif TILED_OUTPUT:
-                pass  # dead tile; topk filters with k_start/lengths
-            elif write_invalid_logits != Int32(0):
-                lane_group = lane // Int32(4)
-                lane_pair_base = Int32(2) * (lane % Int32(4))
-                for mma_kv in cutlass.range_constexpr(_PREFILL_NUM_MMA_KV):
-                    for reg_id in cutlass.range_constexpr(8):
-                        row_slot = (reg_id % 4) // 2
-                        q_local = (
-                            warp_q_idx * Int32(16) + lane_group + Int32(8 * row_slot)
-                        )
-                        k_local = (
-                            warp_k_idx * Int32(_PREFILL_NUM_MMA_KV * 16)
-                            + mma_kv * Int32(16)
-                            + lane_pair_base
-                            + Int32(8 * (reg_id // 4))
-                            + Int32(reg_id % 2)
-                        )
-                        q_row = q_tile_base + q_local
-                        k_row = k_tile_base + k_local
-                        if (
-                            q_local < Int32(_PREFILL_BLOCK_Q)
-                            and k_local < Int32(_PREFILL_BLOCK_K)
-                            and q_row < valid_q_rows
-                            and k_row < k_total_rows
-                        ):
-                            logits_out[q_row, k_row] = Float32(-Float32.inf)
+            # Dead tiles skip output under BLOCK_SCORE_OUTPUT (host -inf prefill)
+            # and TILED_OUTPUT (topk filters with k_start/lengths).
+            if cutlass.const_expr(not BLOCK_SCORE_OUTPUT and not TILED_OUTPUT):
+                if write_invalid_logits != Int32(0):
+                    lane_group = lane // Int32(4)
+                    lane_pair_base = Int32(2) * (lane % Int32(4))
+                    for mma_kv in cutlass.range_constexpr(_PREFILL_NUM_MMA_KV):
+                        for reg_id in cutlass.range_constexpr(8):
+                            row_slot = (reg_id % 4) // 2
+                            q_local = (
+                                warp_q_idx * Int32(16)
+                                + lane_group
+                                + Int32(8 * row_slot)
+                            )
+                            k_local = (
+                                warp_k_idx * Int32(_PREFILL_NUM_MMA_KV * 16)
+                                + mma_kv * Int32(16)
+                                + lane_pair_base
+                                + Int32(8 * (reg_id // 4))
+                                + Int32(reg_id % 2)
+                            )
+                            q_row = q_tile_base + q_local
+                            k_row = k_tile_base + k_local
+                            if (
+                                q_local < Int32(_PREFILL_BLOCK_Q)
+                                and k_local < Int32(_PREFILL_BLOCK_K)
+                                and q_row < valid_q_rows
+                                and k_row < k_total_rows
+                            ):
+                                logits_out[q_row, k_row] = Float32(-Float32.inf)
 
 
 class DSAContiguousLogitsPrefillKernelBlockScores(DSAContiguousLogitsPrefillKernel):
@@ -2069,6 +2339,15 @@ class DSAContiguousLogitsPrefillKernelBlockScores(DSAContiguousLogitsPrefillKern
     prefill logits kernel.  A concrete type prevents two semantically distinct
     compile specs from collapsing onto one generated CUDA entry-point symbol,
     which is required for exact per-launch resource accounting.
+    """
+
+
+class DSAContiguousLogitsPrefill4HeadKernel(DSAContiguousLogitsPrefillKernel):
+    """Distinct compile identity for the compact 4-head prefill specialization.
+
+    Inherits the BK=256 prefill ABI while using a 46 KiB shared-memory layout
+    (32 KiB K + 12 KiB 3-slot Q ring + scales/metadata, reading weights directly
+    from global/L1) so SM120 sustains 2 CTAs/SM residency.
     """
 
 
@@ -2630,22 +2909,29 @@ class DSAContiguousLogitsPrefill512Kernel:
                                     logits_out[q_row, k_row] = Float32(-Float32.inf)
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _build_dsa_contiguous_prefill_kernel(
     *,
     tiled_output: bool = False,
     score_mode: int = IndexerScoreMode.DSA_RELU_SUM,
     block_score_output: bool = False,
+    compact_4head: bool = False,
 ) -> DSAContiguousLogitsPrefillKernel:
-    kernel_type = (
-        DSAContiguousLogitsPrefillKernelBlockScores
-        if block_score_output
-        else DSAContiguousLogitsPrefillKernel
-    )
+    if compact_4head and block_score_output:
+        raise ValueError(
+            "compact_4head prefill specialization does not support block_score_output"
+        )
+    if block_score_output:
+        kernel_type = DSAContiguousLogitsPrefillKernelBlockScores
+    elif compact_4head:
+        kernel_type = DSAContiguousLogitsPrefill4HeadKernel
+    else:
+        kernel_type = DSAContiguousLogitsPrefillKernel
     return kernel_type(
         tiled_output=tiled_output,
         score_mode=score_mode,
         block_score_output=block_score_output,
+        compact_4head=compact_4head,
     )
 
 
@@ -3065,6 +3351,11 @@ def run_contiguous_logits_kernel(
         )
     )
 
+    _compact_4head = (
+        _use_prefill
+        and _prefill_block_k == _PREFILL_BLOCK_K
+        and 1 <= int(q_fp8.shape[1]) <= _PREFILL_COMPACT_MAX_HEADS
+    )
     if _prefill_block_k == _PREFILL512_BLOCK_K:
         kernel = _build_dsa_contiguous_prefill512_kernel(
             tiled_output=_tiled_output,
@@ -3076,6 +3367,7 @@ def run_contiguous_logits_kernel(
             tiled_output=_tiled_output,
             score_mode=score_mode,
             block_score_output=False,
+            compact_4head=_compact_4head,
         )
     else:
         kernel = _build_dsa_contiguous_kernel(
@@ -3163,7 +3455,9 @@ def run_contiguous_logits_kernel(
             if _prefill_block_k == _PREFILL512_BLOCK_K
             and int(q_fp8.shape[1]) == _PREFILL512_H32_WEIGHT_COLS
             else (
-                "prefill512" if _prefill_block_k == _PREFILL512_BLOCK_K else "prefill"
+                "prefill512"
+                if _prefill_block_k == _PREFILL512_BLOCK_K
+                else ("prefill_h4" if _compact_4head else "prefill")
             )
         )
         q_heads_batch = (
@@ -3173,7 +3467,7 @@ def run_contiguous_logits_kernel(
                 else _PREFILL512_Q_HEADS_BATCH
             )
             if _prefill_block_k == _PREFILL512_BLOCK_K
-            else None
+            else (_PREFILL_COMPACT_Q_STAGE_SLOTS if _compact_4head else None)
         )
         facts = _contiguous_logits_compile_facts(
             variant=_prefill_cache_variant,

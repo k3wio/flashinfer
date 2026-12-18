@@ -8,8 +8,8 @@ unrelated ``SourceDependencies`` closures (such as ``compressed_sparse_mla``).
 from __future__ import annotations
 
 # Measured small-row limits. C4 uses top-k 512 with either 64 heads
-# (DeepSeek V4) or 32 heads (GLM-5.3-Flash), while GLM-5.2 uses 32 heads and
-# top-k 2048.
+# (DeepSeek V4) or 32 heads (GLM-5.3-Flash), while top-k 2048 shapes with
+# 4 or 32 heads extend the fused route through 16 rows.
 FUSED_MAX_ROWS = 6
 _C4_B12X_FUSED_MAX_ROWS = 16
 _GLM32_FUSED_MAX_ROWS = 16
@@ -43,7 +43,7 @@ def fused_indexer_scratch_max_rows(
         and compute_capability in {(12, 0), (12, 1)}
     ):
         return _C4_B12X_FUSED_MAX_ROWS
-    if int(topk) == 2048 and int(num_heads) == 32:
+    if int(topk) == 2048 and int(num_heads) in {4, 32}:
         return _GLM32_FUSED_MAX_ROWS
     return FUSED_MAX_ROWS
 

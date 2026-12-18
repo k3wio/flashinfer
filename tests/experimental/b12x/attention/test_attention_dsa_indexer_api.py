@@ -16,7 +16,12 @@ from b12x.attention.dsa_indexer.kernel import (
     run_paged_supertile_logits_kernel,
 )
 from b12x.attention.dsa_indexer.contiguous_kernel import (
+    DSAContiguousLogitsPrefill4HeadKernel,
+    DSAContiguousLogitsPrefillKernel,
+    _build_dsa_contiguous_prefill_kernel,
     build_indexer_contiguous_logits_kernel_binding,
+    get_dsa_contiguous_prefill_shared_storage_cls,
+    resolve_contiguous_prefill_block_k,
 )
 from b12x.attention.dsa_indexer.tiled_topk import run_row_topk
 from b12x.attention.dsa_indexer.reference import (
@@ -32,9 +37,6 @@ from b12x.attention.dsa_indexer._impl import (
     contiguous_tiled_topk,
     paged_decode_logits,
     uses_paged_mqa_schedule,
-)
-from b12x.attention.dsa_indexer.contiguous_kernel import (
-    resolve_contiguous_prefill_block_k,
 )
 from b12x.attention.dsa_indexer.scratch import (
     B12XIndexerContiguousScratchCaps,
@@ -533,6 +535,56 @@ def test_dsa_contiguous_prefill_block_k_env_overrides(monkeypatch) -> None:
         )
 
 
+def test_dsa_contiguous_prefill_4head_specialization_and_smem_budget(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("B12X_DSA_CONTIGUOUS_PREFILL_THRESHOLD", raising=False)
+    monkeypatch.delenv("B12X_DSA_CONTIGUOUS_PREFILL_BLOCK_K", raising=False)
+
+    assert (
+        resolve_contiguous_prefill_block_k(
+            valid_q_rows=256,
+            k_rows=3072,
+            num_heads=4,
+        )
+        == 256
+    )
+    assert (
+        resolve_contiguous_prefill_block_k(
+            valid_q_rows=3072,
+            k_rows=65536,
+            num_heads=4,
+        )
+        == 256
+    )
+
+    k_compact = _build_dsa_contiguous_prefill_kernel(
+        tiled_output=True,
+        compact_4head=True,
+    )
+    k_std = _build_dsa_contiguous_prefill_kernel(
+        tiled_output=True,
+        compact_4head=False,
+    )
+    assert type(k_compact) is DSAContiguousLogitsPrefill4HeadKernel
+    assert type(k_std) is DSAContiguousLogitsPrefillKernel
+    with pytest.raises(ValueError, match="block_score_output"):
+        _build_dsa_contiguous_prefill_kernel(
+            tiled_output=False,
+            block_score_output=True,
+            compact_4head=True,
+        )
+
+    compact_smem = get_dsa_contiguous_prefill_shared_storage_cls(
+        compact_4head=True
+    ).size_in_bytes()
+    standard_smem = get_dsa_contiguous_prefill_shared_storage_cls(
+        compact_4head=False
+    ).size_in_bytes()
+    assert compact_smem <= 49152
+    assert compact_smem < standard_smem
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required for paged kernel coverage"
 )
@@ -886,6 +938,8 @@ def test_contiguous_logits_matches_reference_for_sparse_tile_ranges() -> None:
     "q_rows,num_heads,k_rows,prefill_block_k",
     [
         pytest.param(5, 3, 64, None, id="decode"),
+        pytest.param(256, 3, 512, 256, id="prefill256-h3"),
+        pytest.param(256, 4, 512, 256, id="prefill256-h4"),
         pytest.param(256, 8, 512, 256, id="prefill256"),
         pytest.param(1024, 32, 4096, 512, id="prefill512-h32"),
     ],
@@ -1218,6 +1272,136 @@ def test_contiguous_logits_cuda_matches_reference_for_dense_long_prefill(
     _assert_logits_close(actual, expected)
     # No position should have silently fallen back to -inf.
     assert torch.isfinite(actual).all(), "kernel left finite positions as -inf"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for contiguous kernel coverage"
+)
+@pytest.mark.parametrize("num_heads", [1, 3, 4])
+@pytest.mark.parametrize(
+    "q_rows, k_rows",
+    [
+        (256, 513),
+        (300, 3072),
+    ],
+)
+def test_contiguous_logits_cuda_matches_reference_for_compact_4head_prefill(
+    num_heads: int,
+    q_rows: int,
+    k_rows: int,
+) -> None:
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(72_700 + num_heads * 97 + q_rows * 17 + k_rows)
+
+    q_fp8 = (
+        torch.randn((q_rows, num_heads, 128), generator=gen, dtype=torch.float32).to(
+            device=device
+        )
+        / 2
+    ).to(torch.float8_e4m3fn)
+    weights = torch.randn((q_rows, num_heads), generator=gen, dtype=torch.float32).to(
+        device=device
+    )
+    k = (
+        torch.randn((k_rows, 128), generator=gen, dtype=torch.float32).to(device=device)
+        / 3
+    )
+    kv_fp8 = _quantize_rows_to_kv_fp8(k)
+    positions = torch.arange(q_rows, dtype=torch.int32, device=device)
+    k_start = torch.zeros(q_rows, dtype=torch.int32, device=device)
+    k_end = torch.clamp(positions + 1, max=k_rows).to(torch.int32)
+
+    actual = contiguous_logits(
+        q_fp8=q_fp8,
+        weights=weights,
+        kv_fp8=kv_fp8,
+        metadata=IndexerContiguousMetadata(k_start=k_start, k_end=k_end),
+    )
+    actual_no_fill = contiguous_logits(
+        q_fp8=q_fp8,
+        weights=weights,
+        kv_fp8=kv_fp8,
+        metadata=IndexerContiguousMetadata(k_start=k_start, k_end=k_end),
+        preinitialize_invalid_logits=False,
+    )
+    expected = contiguous_logits_reference(
+        q_fp8=q_fp8,
+        weights=weights,
+        kv_fp8=kv_fp8,
+        k_start=k_start,
+        k_end=k_end,
+    )
+    torch.cuda.synchronize(device)
+    _assert_logits_close(actual, expected)
+    _assert_logits_close(actual_no_fill, expected)
+    for q in (0, q_rows // 2, q_rows - 1):
+        ke = min(q + 1, k_rows)
+        if ke < k_rows:
+            assert torch.isneginf(actual[q, ke:]).all()
+            assert torch.isneginf(actual_no_fill[q, ke:]).all()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for tiled topk coverage"
+)
+def test_contiguous_tiled_topk_cuda_matches_reference_for_4head_prefill() -> None:
+    """Tiled-output compact 4-head prefill exercises register ballot fast-exit and 3-slot Q ring."""
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(72_888)
+
+    q_rows, num_heads, k_rows, topk = 300, 4, 3072, 2048
+    q_fp8 = (
+        torch.randn((q_rows, num_heads, 128), generator=gen, dtype=torch.float32).to(
+            device=device
+        )
+        / 2
+    ).to(torch.float8_e4m3fn)
+    weights = torch.randn((q_rows, num_heads), generator=gen, dtype=torch.float32).to(
+        device=device
+    )
+    k = (
+        torch.randn((k_rows, 128), generator=gen, dtype=torch.float32).to(device=device)
+        / 3
+    )
+    kv_fp8 = _quantize_rows_to_kv_fp8(k)
+    k_start = torch.zeros(q_rows, dtype=torch.int32, device=device)
+    k_end = torch.linspace(128, k_rows, q_rows, dtype=torch.int32, device=device)
+
+    out_vals = torch.empty((q_rows, topk), dtype=torch.float32, device=device)
+    out_idxs = torch.empty((q_rows, topk), dtype=torch.int32, device=device)
+    returned_idxs = contiguous_tiled_topk(
+        q_fp8=q_fp8,
+        weights=weights,
+        kv_fp8=kv_fp8,
+        metadata=IndexerContiguousMetadata(k_start=k_start, k_end=k_end),
+        topk=topk,
+        output_values=out_vals,
+        output_indices=out_idxs,
+    )
+    assert returned_idxs.data_ptr() == out_idxs.data_ptr()
+    expected = contiguous_logits_reference(
+        q_fp8=q_fp8,
+        weights=weights,
+        kv_fp8=kv_fp8,
+        k_start=k_start,
+        k_end=k_end,
+    )
+    torch.cuda.synchronize(device)
+    for row in (0, 31, 150, q_rows - 1):
+        live = int(k_end[row].item())
+        expected_live = min(topk, live)
+        row_idxs = out_idxs[row].cpu()
+        row_vals = out_vals[row].cpu()
+        valid_mask = row_idxs >= 0
+        assert int(valid_mask.sum().item()) == expected_live
+        assert len(set(row_idxs[valid_mask].tolist())) == expected_live
+        ref_vals = torch.topk(
+            expected[row, :live], expected_live, largest=True
+        ).values.cpu()
+        got_vals = row_vals[valid_mask].sort(descending=True).values
+        torch.testing.assert_close(got_vals, ref_vals, atol=2e-2, rtol=1e-3)
 
 
 @pytest.mark.skipif(

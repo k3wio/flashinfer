@@ -997,7 +997,7 @@ def resolve_fused_indexer_path(
     metadata; live seqlen is deliberately absent, so the selected route is stable
     across vLLM CUDA-graph replays. The general small-decode gate remains six
     rows. C4's 64-head and 32-head top-k-512 shapes use fused through B16 on
-    SM120 and SM121. GLM-5.2's 32-head/top-k-2048 shape uses fused through B16
+    SM120 and SM121. Top-k-2048 shapes with 4 or 32 heads use fused through B16
     and the streamed tiled route beyond. Prefill is selected before this
     decode-only resolver and remains packed-contiguous.
     """
@@ -1010,7 +1010,7 @@ def resolve_fused_indexer_path(
             compute_capability in {(12, 0), (12, 1)}
             and int(num_rows) <= _C4_B12X_FUSED_MAX_ROWS
         )
-    if int(topk) == 2048 and num_heads is not None and int(num_heads) == 32:
+    if int(topk) == 2048 and num_heads is not None and int(num_heads) in {4, 32}:
         return int(num_rows) <= _GLM32_FUSED_MAX_ROWS
     return int(num_rows) <= FUSED_MAX_ROWS
 

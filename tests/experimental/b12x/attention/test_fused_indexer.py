@@ -57,6 +57,51 @@ def test_fused_indexer_warmup_rows_cover_glm_policies(monkeypatch):
     assert rows == tuple(range(1, 17))
 
 
+def test_fused_indexer_warmup_rows_cover_4head_policies(monkeypatch):
+    from b12x.attention.dsa_indexer import fused_indexer
+
+    # On 110 SMs, rows 14 and 15 both map to 7 CTAs/group (110 // 14 == 110 // 15 == 7),
+    # so policy deduplication omits row 15 while retaining row 16 (6 CTAs/group).
+    props_110 = type("Props", (), {"multi_processor_count": 110})()
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props_110)
+    monkeypatch.setattr(
+        fused_indexer,
+        "effective_cooperative_sms",
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            110 if available_sms is None else available_sms
+        )
+        - reserve_sms,
+    )
+
+    rows_110 = fused_indexer_decode_warmup_rows(
+        topk=2048,
+        num_heads=4,
+        max_pages=9114,
+        device=torch.device("cuda"),
+    )
+    assert rows_110 == (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16)
+
+    # On 188 SMs, all row counts 1..16 map to distinct ctas_per_group policies.
+    props_188 = type("Props", (), {"multi_processor_count": 188})()
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props_188)
+    monkeypatch.setattr(
+        fused_indexer,
+        "effective_cooperative_sms",
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            188 if available_sms is None else available_sms
+        )
+        - reserve_sms,
+    )
+
+    rows_188 = fused_indexer_decode_warmup_rows(
+        topk=2048,
+        num_heads=4,
+        max_pages=9114,
+        device=torch.device("cuda"),
+    )
+    assert rows_188 == tuple(range(1, 17))
+
+
 def test_fused_indexer_warmup_rows_deduplicate_policies(monkeypatch):
     from b12x.attention.dsa_indexer import fused_indexer
 
@@ -208,6 +253,37 @@ def test_fused_indexer_route_covers_glm_decode_buckets(width, rows):
         num_rows=rows,
         width=width,
         num_heads=32,
+    )
+
+
+@pytest.mark.parametrize("width", [8192, 16384, 32768, 131072])
+@pytest.mark.parametrize("rows", [1, 2, 4, 7, 8, 16])
+def test_fused_indexer_route_covers_4head_decode_buckets(width, rows):
+    assert resolve_fused_indexer_path(
+        topk=2048,
+        num_rows=rows,
+        width=width,
+        num_heads=4,
+    )
+
+
+@pytest.mark.parametrize("rows", [17, 32, 64])
+def test_fused_indexer_route_stops_after_4head_decode_buckets(rows):
+    assert not resolve_fused_indexer_path(
+        topk=2048,
+        num_rows=rows,
+        width=16384,
+        num_heads=4,
+    )
+
+
+def test_fused_indexer_scratch_rows_cover_4head_topk2048_policy():
+    assert (
+        fused_indexer_scratch_max_rows(
+            topk=2048,
+            num_heads=4,
+        )
+        == 16
     )
 
 
@@ -1528,3 +1604,75 @@ def test_paged_scratch_shared_arena_poisoned_merge_state_no_deadlock(initialize:
             atol=0,
         )
         assert set(out_i[r].cpu().tolist()) == set(ref_i[r].cpu().tolist())
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for fused indexer"
+)
+@pytest.mark.parametrize("rows", [8, 16])
+def test_fused_indexer_paged_4head_extended_rows_matches_reference(rows: int):
+    """4-head top-k-2048 decode routes to paged_fused through 16 rows and matches reference."""
+    from b12x.attention.dsa_indexer.scratch import (
+        B12XIndexerPagedScratchCaps,
+        plan_indexer_paged_scratch,
+    )
+
+    device = torch.device("cuda")
+    heads, topk, seqlen = 4, 2048, 4096
+    max_pages = seqlen // _PS
+    plan = plan_indexer_paged_scratch(
+        B12XIndexerPagedScratchCaps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_page_table_width=max_pages,
+            topk=topk,
+            page_size=_PS,
+            mode="decode",
+        )
+    )
+    assert plan.layout.route == "paged_fused"
+
+    q_fp8, weights, k_fp8, k_scales, page_table, seqlens = _build_case(
+        rows, heads, seqlen, topk, seed=409 + rows, device=device
+    )
+    num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    pack_cap, state_words = fused_indexer_scratch_capacity(rows, topk, num_sms)
+    pack_values = torch.empty((pack_cap,), dtype=torch.float32, device=device)
+    pack_indices = torch.empty((pack_cap,), dtype=torch.int32, device=device)
+    merge_state = torch.zeros((state_words,), dtype=torch.int32, device=device)
+    out_i = torch.empty((rows, topk), dtype=torch.int32, device=device)
+    out_v = torch.empty((rows, topk), dtype=torch.float32, device=device)
+
+    def _run():
+        run_fused_paged_indexer(
+            q_bytes=q_fp8.view(torch.uint8),
+            weights=weights,
+            k_quant_bytes=k_fp8.view(torch.uint8).contiguous(),
+            k_scales=k_scales,
+            real_page_table=page_table,
+            seqlens=seqlens,
+            num_heads=heads,
+            topk=topk,
+            out_indices=out_i,
+            out_values=out_v,
+            pack_values=pack_values,
+            pack_indices=pack_indices,
+            merge_state=merge_state,
+            merge_state_preinitialized=True,
+        )
+
+    _run()
+    torch.cuda.synchronize(device)
+    golden = _golden_varlen_scores(q_fp8, weights, k_fp8, k_scales, page_table, seqlens)
+    _assert_varlen_topk_matches_golden(out_i, out_v, golden, topk, atol=2e-2)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run()
+    for _ in range(5):
+        out_i.fill_(-1)
+        out_v.fill_(float("nan"))
+        graph.replay()
+    torch.cuda.synchronize(device)
+    _assert_varlen_topk_matches_golden(out_i, out_v, golden, topk, atol=2e-2)
